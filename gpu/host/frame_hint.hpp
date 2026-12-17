@@ -53,11 +53,12 @@
 //
 // That session is kept as this process's is. iOS's threads are forgotten when they end (a name
 // that changed is another thread's), and the session is asked for only when those that stand
-// change, whatever came of asking the last time. Where the service takes fewer threads than
-// stand, it gets the compositor's first, which every frame crosses and which is named only
-// once, then the apps' from the one named last; a refusal is tried again with the advertised
-// count if smaller, then halves down to one, for a session there is as for a first, and one
-// refused all the way down leaves the session as it was.
+// or their rank change, whatever came of asking the last time. Where the service takes fewer
+// threads than stand, it gets the compositor's first, which every frame crosses and which is
+// named only once, then the apps' from the one named last (a thread named an app's and then
+// the compositor's goes before the apps from then on); a refusal is tried again with the
+// advertised count if smaller, then halves down to one, for a session there is as for a first,
+// and one refused all the way down leaves the session as it was.
 //
 // Never hand over more than 32 ids, however many threads there are: a refusal is recoverable,
 // but one vendor's powerhal copies the ids into a 128-byte field (32 ids) without checking the
@@ -244,14 +245,16 @@ class FrameHint {
   // A thread of iOS's that carries the frame (kFrameThread), `compositor` where it is the one
   // that gives the compositor's swaps: it joins the guest's session at the next frame reported.
   // Named threads are kept for as long as they stand, kMaxGuests of them at most: past that the
-  // app's named longest ago goes, and never the compositor's, which is named once.
+  // app's named longest ago goes, and never the compositor's, which is named once. A thread
+  // named again as what it is keeps its place, and the compositor's stays the compositor's; an
+  // app's thread named the compositor's is that from then on, before the apps' in rank.
   void add_guest(int32_t tid, bool compositor = false) {
     char comm[64] = {};
     std::lock_guard<std::mutex> hold(lock_);
     if (!seams_.guest_comm(tid, comm)) return;
     for (auto it = guests_.begin(); it != guests_.end(); ++it) {
       if (it->tid != tid) continue;
-      if (it->comm == comm) compositor = compositor || it->compositor;
+      if (it->comm == comm && (it->compositor || !compositor)) return;  // nothing new
       guests_.erase(it);
       break;
     }
@@ -600,18 +603,17 @@ class FrameHint {
 
   // The guest's session over the threads iOS named that still stand (add_guest). Like the
   // host's it is asked for only when those threads change, whatever came of asking the last
-  // time: the first kMaxSessionThreads of them in rank, and after a refusal the advertised count
-  // if smaller, then halves down to one, for a session there is as for a first. Refused down to
-  // one, the session there was stays.
+  // time, and here when their rank does: a session of fewer than all takes other threads once
+  // one of them turns out to be the compositor's. It is the first kMaxSessionThreads of them in
+  // rank, and after a refusal the advertised count if smaller, then halves down to one, for a
+  // session there is as for a first. Refused down to one, the session there was stays.
   void update_guests(int64_t now) {
     guests_changed_ = false;
     guests_at_ = now;
     prune_guests();
     const std::vector<int32_t> ranked = ranked_guests();
-    std::vector<int32_t> standing = ranked;
-    std::sort(standing.begin(), standing.end());
-    if (standing == guest_asked_) return;
-    guest_asked_ = std::move(standing);
+    if (ranked == guest_asked_) return;
+    guest_asked_ = ranked;
     if (ranked.empty()) {
       if (guest_session_) seams_.close(guest_session_);
       guest_session_ = nullptr;
@@ -685,7 +687,7 @@ class FrameHint {
   int64_t guests_at_ = -1;            // when it was last brought up to date
   void* guest_session_ = nullptr;     // the session over them
   std::vector<int32_t> guest_tids_;   // its threads, sorted
-  std::vector<int32_t> guest_asked_;  // those standing when it was last asked for, sorted
+  std::vector<int32_t> guest_asked_;  // those standing when it was last asked for, in rank
   int64_t guest_target_ns_ = 0;
   bool guest_refused_ = false;
   std::vector<int32_t> all_;   // this process's, as last read

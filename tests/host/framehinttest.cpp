@@ -743,6 +743,56 @@ void test_guest_capped_session_follows() {
   recreated.report(5000000, 8000000);
   check(old.made.back() == std::vector<int32_t>({500}) && old.closes == 1,
         "without setThreads a thread that stands takes the ended one's place in a new session");
+
+  // A thread the capped session left out, named the compositor's after a frame was reported:
+  // the same threads stand, in another rank, and the session is the compositor's.
+  for (bool set_threads : {true, false}) {
+    Fake late;
+    g = &late;
+    late.threads = {101};
+    late.guests = {{600, "WindowServer"}, {601, "a"}};
+    late.refuse_above = 1;
+    auto late_seams = test_seams();
+    if (!set_threads) late_seams.set_threads = nullptr;
+    FrameHint promoted(seam_say, late_seams, &late);
+    promoted.add_guest(600);
+    promoted.add_guest(601);
+    promoted.report(5000000, 8000000);
+    check(late.made.back() == std::vector<int32_t>({601}), "of two apps under a limit of one, the one named last has the session");
+    promoted.add_guest(600, true);
+    late.now += 10000000;
+    promoted.report(5000000, 8000000);
+    check(set_threads ? !late.set_to.empty() && late.set_to.back() == std::vector<int32_t>({600})
+                      : late.made.back() == std::vector<int32_t>({600}) && late.closes == 1,
+          set_threads ? "an app's thread named the compositor's after a frame takes the capped session"
+                      : "as it does in a new session where there is no setThreads");
+    const int creates = late.creates, sets = late.sets, closes = late.closes;
+    promoted.add_guest(600, true);
+    promoted.add_guest(600);
+    promoted.add_guest(601);
+    for (int i = 0; i < 3; ++i) {
+      late.now += 2000000000;
+      promoted.report(5000000, 8000000);
+    }
+    check(late.creates == creates && late.sets == sets && late.closes == closes,
+          "and nothing is asked for when they are named again as what they are");
+  }
+
+  // Where the session takes them all, a thread named the compositor's changes nothing to ask for.
+  Fake all;
+  g = &all;
+  all.threads = {101};
+  all.guests = {{600, "WindowServer"}, {601, "a"}};
+  FrameHint whole(seam_say, test_seams(), &all);
+  whole.add_guest(600);
+  whole.add_guest(601);
+  whole.report(5000000, 8000000);
+  const int creates = all.creates, sets = all.sets;
+  whole.add_guest(600, true);
+  all.now += 10000000;
+  whole.report(5000000, 8000000);
+  check(all.creates == creates && all.sets == sets && all.closes == 0,
+        "a session of all of iOS's threads is not asked for again when one is named the compositor's");
 }
 
 // What the service made of iOS's threads is not asked again while the same threads stand.
