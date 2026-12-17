@@ -192,6 +192,24 @@ ThreadHost* live_find(uint32_t port) {
   return nullptr;
 }
 
+// The live thread whose port has the stable key `key`. A thread's own name can be stale (a
+// thread_create_running thread's is moved away by the reply, and the name can later stand for
+// another port), so only the key says which thread a port is. A thread with no key yet has
+// its own name's, as live_threads derives it.
+ThreadHost* live_find_key(uint64_t key) {
+  for (auto& slot : g_live) {
+    ThreadHost* th = slot.load(std::memory_order_acquire);
+    if (!th) continue;
+    uint64_t k = __atomic_load_n(&th->thread_port_key, __ATOMIC_ACQUIRE);
+    if (!k) {
+      uint32_t own = __atomic_load_n(&th->thread_port, __ATOMIC_ACQUIRE);
+      if (own) k = ipc::kobject_key(own, mig::Kobj::kThread);
+    }
+    if (k == key) return th;
+  }
+  return nullptr;
+}
+
 long futex(int32_t* word, int op, int32_t val, const struct timespec* ts = nullptr) {
   return syscall(SYS_futex, word, op, val, ts, nullptr, 0);
 }
@@ -604,8 +622,9 @@ int thread_terminate_port(uint32_t port) {
   {
     // Held while the block is looked at: a thread that ends meanwhile keeps its block (no new
     // thread takes it over), so the request is the thread's that the port names.
+    const uint64_t key = ipc::kobject_key(port, mig::Kobj::kThread);
     RetiredHold h;
-    th = live_find(port);
+    th = key ? live_find_key(key) : nullptr;
     if (!th) return 4;             // KERN_INVALID_ARGUMENT
     if (th->pthread_made) return 53;  // KERN_DENIED: XNU ends no pthread's thread (workqueue's included)
     int32_t none = 0;
@@ -2070,6 +2089,7 @@ void guest_signals_on_fork(ThreadHost* th) {
     th->has_sigsuspend_restore = 0;
     th->can_restart = 0;
     th->thread_port_key = 0;
+    th->pthread_made = 0;  // the child's one thread is its main thread
   }
 }
 
@@ -2103,6 +2123,7 @@ void guest_signals_on_exec(ThreadHost* th) {
     th->altstack_size = 0;
     th->altstack_flags = kDarwinSsDisable;
     th->thread_port_key = 0;
+    th->pthread_made = 0;  // the new image's main thread
   }
 }
 

@@ -22,6 +22,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -650,6 +651,36 @@ static void socket_buffer_sizes() {
         (fresh == u || fresh == alias) && get(fresh, kRcvBuf) != 22000 && get(fresh, kRcvBuf) > 0);
   close(fresh);
   trap::net_fd_closed(fresh);
+
+  // One thread sets SO_RCVBUF while another closes the socket and makes a new one on the
+  // number: a size the guest reads back is one the host socket was given (the new socket never
+  // takes the old one's). Read the guest's value first, so a set between the two reads cannot
+  // look like one.
+  std::atomic<int> cur{static_cast<int>(call(B_socket, {2, SOCK_DGRAM, 0}).v0)};
+  std::atomic<bool> done{false};
+  std::thread setter([&] {
+    while (!done.load(std::memory_order_acquire)) set(cur.load(), kRcvBuf, 30000, kData + 4096);
+  });
+  int phantom = 0;
+  for (int i = 0; i < 3000; ++i) {
+    int fd = cur.load();
+    close(fd);
+    trap::net_fd_closed(fd);
+    int next = static_cast<int>(call(B_socket, {2, SOCK_DGRAM, 0}).v0);
+    cur.store(next);
+    int64_t guest = get(next, kRcvBuf, kData + 8192);
+    int host = 0;
+    socklen_t hn = sizeof host;
+    getsockopt(next, SOL_SOCKET, SO_RCVBUF, &host, &hn);
+    if (guest == 30000 && host != 60000) ++phantom;
+  }
+  done.store(true, std::memory_order_release);
+  setter.join();
+  close(cur.load());
+  trap::net_fd_closed(cur.load());
+  printf("  (%d of 3000 new sockets read back a size their host socket was not given)\n", phantom);
+  check("a size set while the descriptor is closed and reused stays with the socket it was set on",
+        phantom == 0);
 }
 
 int main() {

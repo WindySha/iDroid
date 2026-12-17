@@ -519,6 +519,39 @@ int main() {
     ipc::owned_thread = PeerState::kPort;
   }
 
+  // thread_terminate finds its thread by the port's key, never by a thread's own name: the
+  // peer's own name (kPort) is stale here, a name that now stands for this thread's port. Taking
+  // the peer would send it kTerminateSignal, which this test has no handler for; this thread is
+  // only marked (it would end as its call returned).
+  {
+    const uint64_t kSelfKey = (1ull << 32) | kSelfPort, kPeerKey = (1ull << 32) | PeerState::kPort;
+    const uint64_t self_saved = __atomic_load_n(&self->thread_port_key, __ATOMIC_ACQUIRE);
+    const uint64_t peer_saved = __atomic_load_n(&pth->thread_port_key, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&self->thread_port_key, kSelfKey, __ATOMIC_RELEASE);
+    __atomic_store_n(&pth->thread_port_key, kPeerKey, __ATOMIC_RELEASE);
+    ipc::owned_thread = 0;
+    ipc::remap_from = kSelfPort;
+    ipc::remap_to = PeerState::kPort;
+    const int32_t self_count = __atomic_load_n(&self->suspend_count, __ATOMIC_SEQ_CST);
+    check(thread_terminate_port(PeerState::kPort) == 0 && __atomic_load_n(&self->terminating, __ATOMIC_SEQ_CST) == 1 &&
+              __atomic_load_n(&pth->terminating, __ATOMIC_SEQ_CST) == 0,
+          "thread_terminate takes the thread whose port a stale own name now names, by its key");
+    check(thread_terminate_port(PeerState::kPort) == 37, "a second thread_terminate is KERN_TERMINATED");
+    __atomic_store_n(&self->terminating, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&self->suspend_count, self_count, __ATOMIC_SEQ_CST);
+    // A pthread's thread (bsdthread_create's, a workqueue thread's) is refused, as XNU does.
+    ipc::remap_from = ipc::remap_to = 0;
+    ipc::owned_thread = PeerState::kPort;
+    __atomic_store_n(&pth->pthread_made, 1, __ATOMIC_SEQ_CST);
+    check(thread_terminate_port(PeerState::kPort) == 53 && __atomic_load_n(&pth->terminating, __ATOMIC_SEQ_CST) == 0 &&
+              __atomic_load_n(&pth->suspend_count, __ATOMIC_SEQ_CST) == 0,
+          "thread_terminate refuses a pthread's thread with KERN_DENIED and marks nothing");
+    __atomic_store_n(&pth->pthread_made, 0, __ATOMIC_SEQ_CST);
+    check(thread_terminate_port(0x5998) == 4, "thread_terminate of a name that is no thread is KERN_INVALID_ARGUMENT");
+    __atomic_store_n(&self->thread_port_key, self_saved, __ATOMIC_RELEASE);
+    __atomic_store_n(&pth->thread_port_key, peer_saved, __ATOMIC_RELEASE);
+  }
+
   peer.stop.store(true, std::memory_order_release);
   pthread_join(pt, nullptr);
 

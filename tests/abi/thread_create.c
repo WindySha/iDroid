@@ -101,7 +101,19 @@ static void blocked_receiver(void) {
   REC("create a thread that receives", "kr=%d", kr);
   if (kr) return;
   while (!atomic_load_explicit(&receiver, memory_order_acquire)) sched_yield();
-  usleep(200000);  // in the receive by now
+  // Asleep in the receive (5 s at most), as tests/abi/porttask.c waits for its receivers.
+  int waiting = 0;
+  for (int i = 0; i < 500 && waiting < 3; ++i) {
+    struct thread_basic_info info;
+    mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
+    if (thread_info(t, THREAD_BASIC_INFO, (thread_info_t)&info, &count) == KERN_SUCCESS &&
+        info.run_state == TH_STATE_WAITING)
+      ++waiting;
+    else
+      waiting = 0;
+    usleep(10000);
+  }
+  if (waiting < 3) REC("the receiving thread, never seen asleep", "state %d", atomic_load(&receiver));
   REC("terminate it in the receive", "kr=%d", thread_terminate(t));
   mach_msg_header_t h;
   memset(&h, 0, sizeof h);

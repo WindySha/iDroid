@@ -2565,7 +2565,9 @@ Sys socket_linger(int fd, const uint64_t* a, bool get, bool ticks) {
 // (d::kSbMax), and reads it back; it refuses a size below 1. Linux doubles what it is given
 // (its bookkeeping) within net.core.[rw]mem_max and reads that back, so the sizes set are kept
 // in the socket's SocketMeta, which its duplicates share and its close drops. A size never set
-// here (or on a socket received from another process) reads as the host's.
+// here (or on a socket received from another process) reads as the host's. The setter takes
+// the SocketMeta before the host call and records into it only if the descriptor still has it
+// after: a close and a new socket on the number meanwhile never get the old socket's size.
 Sys socket_buffer(int fd, const uint64_t* a, bool get, int opt) {
   const int which = opt == SO_RCVBUF;
   int value = 0;
@@ -2580,8 +2582,9 @@ Sys socket_buffer(int fd, const uint64_t* a, bool get, int opt) {
   if (!copy_in(&value, a[3], sizeof value)) return Sys::fail(d::EFAULT_);
   if (value < 1) return Sys::fail(d::EINVAL_);
   value = std::min(value, d::kSbMax);
+  auto m = socket_meta(fd, true);
   if (setsockopt(fd, SOL_SOCKET, opt, &value, sizeof value)) return Sys::fail(d::err(errno));
-  if (auto m = socket_meta(fd, true)) m->buf_size[which].store(value, std::memory_order_relaxed);
+  if (m && socket_meta(fd, false) == m) m->buf_size[which].store(value, std::memory_order_relaxed);
   return Sys::ok();
 }
 
