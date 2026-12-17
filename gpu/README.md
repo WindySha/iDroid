@@ -469,8 +469,8 @@ without them (`kernel/gpu_link.h`, `ask_swap`); the swaps it shows are reported 
 time, as the panel link's are, so the beat runs as it did before. And the host gives a frame
 its swap's time, and tells the screen's time of it, only where it knows whose the image is
 (`gpu/host/swap_images.hpp`): one that more than one present may have made (a present's wait
-gave up, or its image is late) goes to the screen with no time, and the earliest swap it may
-be of is reported with none.
+gave up, or the image was queued after the next present was posted) goes to the screen with no
+time, and the earliest swap it may be of is reported with none, in its frame's turn.
 
 ## Finding out what happens
 

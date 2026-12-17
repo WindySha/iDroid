@@ -92,17 +92,11 @@ class DisplayOut {
     if (swap) presents_.refused(swap);
   }
 
-  // The present of `swap` saw its picture drawn: its frame is queued about now (swap_images.hpp).
+  // The present of `swap` saw its picture drawn: no frame queued from now on is an earlier
+  // present's (swap_images.hpp).
   void note_drawn(uint32_t swap) {
     std::lock_guard<std::mutex> hold(lock_);
     if (swap) presents_.drawn(swap, mono_ns());
-  }
-
-  // The present of `swap` was not seen drawn for as long as it was waited for: its frame may
-  // come yet, after the next present's was asked for (swap_images.hpp).
-  void note_undrawn(uint32_t swap) {
-    std::lock_guard<std::mutex> hold(lock_);
-    if (swap) presents_.undrawn(swap);
   }
 
   // A swap whose frame the screen has shown: when the panel lit it (CLOCK_MONOTONIC nanoseconds;
@@ -348,7 +342,10 @@ class DisplayOut {
       if (ok) sent_.insert(id);
     }
     const uint32_t seq = ++seq_;
-    const bool timed = swap && sure && tells_glass_times_;
+    // An app that says when a frame is on the glass is asked of every swap's frame, so that the
+    // swaps are told of in their frames' order (swap_images.hpp, FrameSwaps); the time it gives
+    // is the swap's only where the image is its present's for certain.
+    const bool awaited = swap && tells_glass_times_;
     // The frame's time goes ahead of it, to an app that keeps frames to their times.
     if (ok && not_before_ns && paces_frames_) {
       DisplayPacket p = {kDisplayFrameTime, seq, static_cast<uint32_t>(not_before_ns),
@@ -358,7 +355,7 @@ class DisplayOut {
     if (ok) {
       DisplayPacket p = {kDisplayFrame, static_cast<uint32_t>(id), static_cast<uint32_t>(id >> 32), seq,
                          (fence >= 0 ? kDisplayAcquireFence : 0u) |
-                             (release_fences_ ? kDisplayReleaseFences : 0u) | (timed ? kDisplayGlassTime : 0u)};
+                             (release_fences_ ? kDisplayReleaseFences : 0u) | (awaited ? kDisplayGlassTime : 0u)};
       iovec iov = {&p, sizeof p};
       msghdr msg = {};
       msg.msg_iov = &iov;
@@ -384,16 +381,11 @@ class DisplayOut {
     }
     if (fence >= 0) close(fence);
     held_[seq] = image;
-    // The swap is told of once the app says its frame is on the glass; at once, with no time,
-    // where the app does not say, or the image is not its present's for certain.
-    if (timed) {
-      frame_swaps_[seq] = swap;
-      // A frame the app has not told of with this many after it is one it will not tell of
-      // (it shows none: its window is away): the swap is told of with no time, as each has to be.
-      while (frame_swaps_.size() > kFramesAwaited) {
-        shown_locked({frame_swaps_.begin()->second, 0, 0});
-        frame_swaps_.erase(frame_swaps_.begin());
-      }
+    // The swap is told of once the app says its frame is on the glass, in the frames' order:
+    // with the screen's time where the image is its present's for certain, and with none where
+    // it is not. Where the app does not say, at once and with no time.
+    if (awaited) {
+      if (const uint32_t unseen = frame_swaps_.sent(seq, swap, sure)) shown_locked({unseen, 0, 0});
     } else if (swap) {
       shown_locked({swap, 0, 0});
     }
@@ -485,11 +477,11 @@ class DisplayOut {
             ++released_;
           }
         } else if (p.magic == kDisplayOnGlass) {
-          // Frames reach the glass in their order: one before this that was not told of never did.
-          auto it = frame_swaps_.find(p.a);
-          if (it != frame_swaps_.end()) {
-            shown_locked({it->second, static_cast<uint64_t>(p.c) << 32 | p.b, p.d});
-            frame_swaps_.erase(frame_swaps_.begin(), std::next(it));
+          // The frame's swap, with the time where it is the swap's (swap_images.hpp).
+          bool timed = false;
+          if (const uint32_t swap = frame_swaps_.on_glass(p.a, &timed)) {
+            if (timed) shown_locked({swap, static_cast<uint64_t>(p.c) << 32 | p.b, p.d});
+            else shown_locked({swap, 0, 0});
           }
         } else if (p.magic == kDisplayShowing) {
           // Older APKs can acknowledge a buffer while SurfaceFlinger still uses it.
@@ -590,11 +582,8 @@ class DisplayOut {
   // The presents whose frames have yet to come, the frames the app has yet to tell of, and the
   // swaps shown that no one has been told of.
   static constexpr size_t kShownKept = 64;
-  // The app says a frame is on the glass a refresh or two after it took it: some three frames
-  // wait at 120 Hz.
-  static constexpr size_t kFramesAwaited = 8;
   SwapImages presents_;
-  std::map<uint32_t, uint32_t> frame_swaps_;  // a frame's sequence to its swap
+  FrameSwaps frame_swaps_;  // the frames the app is to tell of, and their swaps
   std::deque<Shown> shown_;
   std::condition_variable shown_changed_;
   double since_ = 0;

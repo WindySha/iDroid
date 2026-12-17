@@ -3559,13 +3559,13 @@ class Host {
     }
     const bool drawn = state == CopyState::kDrawn;
     if (drawn) {
-      // Its image is queued about now: the display tells the frames' swaps by that.
+      // No image queued from now on is an earlier present's: the display tells the frames'
+      // swaps by that.
       display_out_->note_drawn(swap);
       *copied = 1;
     } else {
       // Its picture may be drawn yet, after the next present is posted: the display then cannot
-      // tell that frame from the next present's.
-      display_out_->note_undrawn(swap);
+      // tell that frame from the next present's, and gives it no time.
       if (++presents_not_drawn_ <= 10 || presents_not_drawn_ % 256 == 0)
         say("the display: no copy of surface %u's present after %d ms (%llu so far)", surface, kPresentDrawnMs,
             (unsigned long long)presents_not_drawn_.load());

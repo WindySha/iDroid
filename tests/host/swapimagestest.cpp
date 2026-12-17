@@ -2,7 +2,8 @@
 
 // Host test of whose image is whose (gpu/host/swap_images.hpp): the swap each image the window
 // queues is told of as, by the presents' order, the times they were posted and seen drawn, and
-// the time the image was queued; and whether it is that swap's for certain.
+// the time the image was queued; and whether it is that swap's for certain. And of the order
+// the swaps are told of in, as the app tells of their frames (FrameSwaps).
 //   scripts/test-host.sh
 #include <cstdint>
 #include <cstdio>
@@ -52,11 +53,8 @@ bool none(const Told& told) { return told.swap == 0 && !told.sure && told.time =
 void posted(SwapImages& images, uint32_t swap, int64_t at) { images.posted(swap, kStart + at * kUs, 1000 + swap); }
 void drawn(SwapImages& images, uint32_t swap, int64_t at) { images.drawn(swap, kStart + at * kUs); }
 
-// A present whose wait gave up, 50 ms after it was posted.
-void gave_up(SwapImages& images, uint32_t swap, int64_t at) {
-  posted(images, swap, at);
-  images.undrawn(swap);
-}
+// A present whose wait gave up, 50 ms after it was posted: it is never told of as seen drawn.
+void gave_up(SwapImages& images, uint32_t swap, int64_t at) { posted(images, swap, at); }
 
 }  // namespace
 
@@ -83,24 +81,28 @@ int main() {
   }
 
   // The device says a picture is drawn and then queues the image, so with the next present
-  // posted at once the image's time falls after that present's: it is still the earlier one's,
-  // which has not had its image, and the image after it is the later one's. (The times of two
-  // such images on a Pixel 9.)
+  // posted at once the image's time may fall after that present's. It may then be either's
+  // (the later one's where the earlier present's image never came): it is told of as the
+  // earlier one's with no time, and the image after it is the later one's for certain, no
+  // present having been posted since. (The times of two such images on a Pixel 9.)
   {
     SwapImages images;
     posted(images, 1, 0);
     drawn(images, 1, 440);
     posted(images, 2, 449);
-    check(its(image(images, 451), 1),
-          "an image queued 2 us after the next present was posted is the present's that was seen drawn before");
+    const Told raced = image(images, 451);
+    check(shown(raced, 1),
+          "an image queued 2 us after the next present was posted is told of as the earlier one's, with no time");
+    check(raced.time != 1001 && raced.time != 1002, "and with neither present's time");
     drawn(images, 2, 990);
-    check(its(image(images, 1022), 2) && images.waiting() == 0, "and the image after it is the later present's");
+    check(its(image(images, 1022), 2) && images.waiting() == 0, "the image after it is the later present's, with its time");
     posted(images, 3, 20000);
     drawn(images, 3, 22600);
     posted(images, 4, 22629);
-    check(its(image(images, 23166), 3), "as is one queued half a millisecond after it");
+    check(shown(image(images, 23166), 3), "as with one queued half a millisecond after the next present was posted");
+    check(its(image(images, 24250), 4) && images.waiting() == 0,
+          "the next image is the next present's, seen drawn yet or not: no other is posted");
     drawn(images, 4, 24300);
-    check(its(image(images, 24329), 4) && images.waiting() == 0, "with the next image the next present's");
   }
 
   // An image held up between its present's draw and its queueing. How long that took gives it
@@ -143,16 +145,25 @@ int main() {
     posted(images, 5, 64000);
     drawn(images, 5, 64650);
     check(its(image(images, 64700), 5) && images.waiting() == 0, "and the next image is its present's again");
-    // What is left (swap_images.hpp): the next present posted at once, and its image queued
-    // before it was seen drawn and soon after the first was.
+    // The same with the next present posted at once, and its image queued soon after the
+    // first was seen drawn: that the first one's picture was drawn does not make the image its.
     posted(images, 6, 80000);
     drawn(images, 6, 80700);
     posted(images, 7, 80800);
-    check(its(image(images, 81500), 6), "with the next present posted at once, such an image is taken for the earlier present's");
+    const Told next = image(images, 81500);
+    check(shown(next, 6) && next.time != 1006,
+          "with the next present posted at once, it has no time, and not the earlier present's");
     drawn(images, 7, 81550);
+    // That image was the later present's, which is kept all the same: the image after it may
+    // be that present's, and has no time either, until a present seen drawn rules it out.
     posted(images, 8, 96000);
+    check(shown(image(images, 96600), 7) && images.waiting() == 1,
+          "a present kept whose image has come costs the next image its time, and gives it no wrong one");
     drawn(images, 8, 96650);
-    check(its(image(images, 96700), 8) && images.waiting() == 0, "and the one after it is told right");
+    posted(images, 9, 112000);
+    drawn(images, 9, 112650);
+    check(its(image(images, 112700), 9) && images.waiting() == 0,
+          "and the one after, queued after its present was seen drawn, is told right");
   }
 
   // A present whose wait gave up, and whose image comes after the next present was posted: it
@@ -290,17 +301,17 @@ int main() {
     check(images.waiting() == 16, "and takes none of them");
   }
 
-  // Marking a present whose image already came, or one never noted, changes nothing.
+  // A present seen drawn after its image came, or one never noted, changes nothing.
   {
     SwapImages images;
     posted(images, 1, 0);
     check(its(image(images, 700), 1), "an image in time");
-    images.undrawn(1);
-    images.undrawn(7);
     drawn(images, 1, 800);
     drawn(images, 8, 800);
+    images.refused(1);
+    images.refused(9);
     posted(images, 2, 60000);
-    check(its(image(images, 60700), 2), "a present marked after its image came is not in the way of the next");
+    check(its(image(images, 60700), 2), "a present told of after its image came is not in the way of the next");
   }
 
   // An image whose time is not of the presents' clock: nothing says when it was queued. The
@@ -343,6 +354,36 @@ int main() {
     }
     check(images.waiting() == 16, "presents whose images never come are not kept for ever");
     check(its(image(images, 40 * 16000 + 700), 40) && images.waiting() == 0, "and the newest is still told");
+  }
+
+  // The swaps are told of as the app tells of their frames, in the frames' order. A swap whose
+  // frame has no time of its own waits behind the one before it, whose frame's time is awaited.
+  {
+    FrameSwaps frames;
+    bool timed = false;
+    check(frames.sent(1, 11, true) == 0 && frames.sent(2, 12, false) == 0 && frames.awaited() == 2,
+          "a swap with no time for its frame is not told of ahead of the one before it, which waits for its time");
+    check(frames.on_glass(1, &timed) == 11 && timed, "the earlier swap is told of first, with the time the app gives");
+    check(frames.on_glass(2, &timed) == 12 && !timed && frames.awaited() == 0, "and the later one after it, with no time");
+    check(frames.on_glass(2, &timed) == 0 && !timed, "a frame told of twice, or one never sent, is no swap's");
+    // A frame the screen never took is not told of, and neither is its swap.
+    frames.sent(3, 13, true);
+    frames.sent(4, 14, false);
+    frames.sent(5, 15, true);
+    frames.sent(6, 16, false);
+    check(frames.on_glass(5, &timed) == 15 && timed && frames.awaited() == 1,
+          "frames before one on the glass that were not told of never were: their swaps are not told of");
+    check(frames.on_glass(4, &timed) == 0 && frames.awaited() == 1, "nor later, out of their turn");
+    check(frames.on_glass(6, &timed) == 16 && !timed && frames.awaited() == 0, "and the frame after is told of in its own");
+    // An app that tells of no frame (its window is away): the swaps are told of all the same.
+    bool none_yet = true;
+    for (uint32_t seq = 10; seq < 18; ++seq) none_yet = frames.sent(seq, 100 + seq, seq % 2 == 0) == 0 && none_yet;
+    check(none_yet && frames.awaited() == 8, "eight frames are awaited");
+    check(frames.sent(18, 118, true) == 110 && frames.awaited() == 8,
+          "with a ninth, the oldest one's swap is told of, with no time");
+    check(frames.sent(19, 119, true) == 111, "and so each in its turn");
+    frames.clear();
+    check(frames.awaited() == 0 && frames.on_glass(19, &timed) == 0, "an app that is gone tells of none");
   }
 
   printf("%s\n", failures ? "FAILED" : "done");
