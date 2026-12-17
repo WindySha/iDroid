@@ -64,6 +64,7 @@ uint32_t g_panel_ppi = 0;
 int g_touch_rotate = 0;
 int g_glass_lead_us = -1;
 bool g_frame_pace = true;
+uint32_t g_frame_pace_max = 7;  // FramePace::kDeepest: no limit of its own
 
 namespace {
 std::atomic<bool>* g_panel_on;
@@ -2154,6 +2155,7 @@ void* show_swaps(void*) {
   setpriority(PRIO_PROCESS, 0, -8);
   std::vector<SwapEvent> shown;  // the signals of the swap on the glass
   FramePace pace;
+  pace.limit(g_frame_pace_max);
   bool settle = false;
   for (;;) {
     Swap swap;
