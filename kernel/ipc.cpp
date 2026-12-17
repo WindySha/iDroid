@@ -2246,6 +2246,16 @@ void kobject_destroy(uint32_t name) {
   kill_port(e->port);
 }
 
+void kobject_destroy_key(uint64_t key) {
+  if (!key) return;
+  IpcHold h;
+  const uint32_t id = port_for_key(key);
+  if (!id) return;
+  Port& p = g->ports[id];
+  if (p.kind != Kind::kKobj || p.kobj != mig::Kobj::kThread || p.owner_task != g_task) return;
+  kill_port(id);
+}
+
 mig::Kobj kobject_of(uint32_t name, uint64_t* data) {
   IpcHold h;
   Entry* e = entry(name);
@@ -3455,6 +3465,9 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
       uint64_t reply_notifier = 0;
       mig::serve(c, kind, rq, reply, sizeof reply, &rsize, &reply_notifier);
       ILOG(kTrap, "  kobject %d id %u -> reply %u", static_cast<int>(kind), a.id, rsize);
+      // A right moved in as the destination is the kernel's now: gone from the caller's space,
+      // as XNU's copyin takes it (thread_terminate's stub moves its thread's send right).
+      if (remote_disp == 17 || remote_disp == 18) port_deallocate(a.remote);
       uint32_t local_disp = (a.bits >> 8) & 0x1F;
       if ((a.local && rsize) || reply_notifier) {
         uint64_t r = kernel_send(rsize ? a.local : 0, local_disp, reply, rsize, reply_notifier);

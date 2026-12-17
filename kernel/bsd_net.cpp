@@ -2559,6 +2559,53 @@ Sys socket_linger(int fd, const uint64_t* a, bool get, bool ticks) {
   return host(setsockopt(fd, SOL_SOCKET, SO_LINGER, &value, sizeof value));
 }
 
+// SO_SNDBUF and SO_RCVBUF. XNU keeps the size asked for, at most kern.ipc.maxsockbuf (SB_MAX,
+// 8 MiB), and reads it back; it refuses a size below 1. Linux doubles what it is given (its
+// bookkeeping) within net.core.[rw]mem_max and reads that back, so the sizes set are kept
+// here by the socket's inode, which a descriptor number reused for another socket does not
+// share. A size never set reads as the host's.
+constexpr int kSbMax = 8 * 1024 * 1024;
+struct SockBufSizes {
+  std::atomic<uint64_t> ino{0};
+  std::atomic<int32_t> size[2]{};  // SO_SNDBUF, SO_RCVBUF (0: not set)
+};
+SockBufSizes g_sockbuf[256];
+std::atomic<uint32_t> g_sockbuf_next{0};
+
+SockBufSizes* sockbuf_sizes(uint64_t ino, bool make) {
+  for (auto& e : g_sockbuf)
+    if (e.ino.load(std::memory_order_acquire) == ino) return &e;
+  if (!make) return nullptr;
+  auto& e = g_sockbuf[g_sockbuf_next.fetch_add(1, std::memory_order_relaxed) % std::size(g_sockbuf)];
+  e.ino.store(0, std::memory_order_release);
+  e.size[0].store(0, std::memory_order_relaxed);
+  e.size[1].store(0, std::memory_order_relaxed);
+  e.ino.store(ino, std::memory_order_release);
+  return &e;
+}
+
+Sys socket_buffer(int fd, const uint64_t* a, bool get, int opt) {
+  const int which = opt == SO_RCVBUF;
+  struct stat st{};
+  const bool known = fstat(fd, &st) == 0 && st.st_ino;
+  int value = 0;
+  if (get) {
+    socklen_t n = sizeof value;
+    if (getsockopt(fd, SOL_SOCKET, opt, &value, &n)) return Sys::fail(d::err(errno));
+    if (SockBufSizes* e = known ? sockbuf_sizes(st.st_ino, false) : nullptr)
+      if (int32_t asked = e->size[which].load(std::memory_order_relaxed)) value = asked;
+    return option_result(a, value);
+  }
+  if (a[4] < sizeof value) return Sys::fail(d::EINVAL_);
+  if (!copy_in(&value, a[3], sizeof value)) return Sys::fail(d::EFAULT_);
+  if (value < 1) return Sys::fail(d::EINVAL_);
+  value = std::min(value, kSbMax);
+  if (setsockopt(fd, SOL_SOCKET, opt, &value, sizeof value)) return Sys::fail(d::err(errno));
+  if (SockBufSizes* e = known ? sockbuf_sizes(st.st_ino, true) : nullptr)
+    e->size[which].store(value, std::memory_order_relaxed);
+  return Sys::ok();
+}
+
 // Network.framework asks for both Darwin TCP_CONNECTION_INFO and TCP_INFO. They
 // describe the same connection, but even their first four bytes differ. Layouts:
 // XNU bsd/netinet/{tcp.h,tcp_private.h} (Darwin 27). Leave unavailable counters
@@ -2893,8 +2940,8 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       case kSoLinger: case kSoLingerSec: return socket_linger(fd, a, get, opt == kSoLinger);
       case kSoOobInline: opt = SO_OOBINLINE; break;
       case kSoReusePort: return reuse_socket_option(fd, a, get, true);
-      case kSoSndBuf: opt = SO_SNDBUF; break;
-      case kSoRcvBuf: opt = SO_RCVBUF; break;
+      case kSoSndBuf: return socket_buffer(fd, a, get, SO_SNDBUF);
+      case kSoRcvBuf: return socket_buffer(fd, a, get, SO_RCVBUF);
       case kSoSndLowat: opt = SO_SNDLOWAT; break;
       case kSoRcvLowat: opt = SO_RCVLOWAT; break;
       case kSoSndTimeo: opt = SO_SNDTIMEO; is_timeval = true; break;

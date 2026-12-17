@@ -58,6 +58,8 @@ struct ThreadHost {
   // fast_q, and thread_get_state reads both for flavor 17 (ARM_NEON_STATE64).
   uint32_t fast_fpsr;
   uint32_t fast_fpcr;
+  // Mach thread_terminate is under way: the thread ends where a suspended one would stand.
+  int32_t terminating;
 };
 static_assert(__builtin_offsetof(ThreadHost, host_x18) == 8);
 static_assert(__builtin_offsetof(ThreadHost, host_tpidr) == 48);
@@ -111,6 +113,10 @@ inline constexpr int kDumpSignal = 30;  // SIGPWR, which no guest signal maps to
 inline constexpr int kSuspendSignal = 63;  // a real-time signal no guest signal maps to
 int thread_suspend_port(uint32_t port);
 int thread_resume_port(uint32_t port);
+// Mach thread_terminate on a thread of this process: as XNU, it stops (another thread before
+// this returns, as thread_wait) and ends on its way back to user mode, the caller's own after
+// the call. KERN_TERMINATED if it is ending already.
+int thread_terminate_port(uint32_t port);
 // ARM_THREAD_STATE64 (flavor 6, 68 words) or ARM_THREAD_STATE (1, unified: 70 words) into
 // `out` (room for `*count` words); `*count` becomes the words written.
 int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_t* count);
@@ -169,6 +175,8 @@ void install_seccomp();
 
 // regs: x0..x7, sp, pc, x18
 extern "C" void idroid_enter_guest_regs(const uint64_t* regs) __attribute__((noreturn));
+// state: arm_thread_state64 (x0..x28, fp, lr, sp, pc, cpsr); x16 carries the branch to pc
+extern "C" void idroid_enter_guest_state(const uint64_t* state) __attribute__((noreturn));
 // Userspace fast-svc entry jumped to from rewritten svc #0x80 trampolines (entry.S).
 extern "C" void idroid_fast_svc_entry();
 // Store one word at a checked guest address, returning -1 on SIGSEGV/SIGBUS.

@@ -84,6 +84,8 @@ struct Start {
   uint32_t sigmask = 0;       // creator's Darwin signal mask (0 for workqueue threads)
   sem_t* ready = nullptr;     // only bsdthread_create waits for a live thread port
   bool suspended = false;     // PTHREAD_START_SUSPENDED: held until thread_resume
+  bool whole_state = false;   // thread_create_running: starts at state, not regs
+  GuestState state{};
 };
 void park_until_request(Worker* w);
 bool wq_start_regs(Worker* w, uint32_t flags, GuestRegs* r);
@@ -112,6 +114,14 @@ void* host_thread_main(void* arg) {
     }
     (void)first;
   }
+  if (s.whole_state) {
+    // No pthread: no TSD to publish the port in. x18 is the guest's TSD base here, which XNU
+    // leaves 0 for a thread thread_create_running makes.
+    s.state.x[18] = 0;
+    th->tsd = 0;
+    if (s.ready) sem_post(s.ready);
+    idroid_enter_guest_state(&s.state.x[0]);
+  }
   th->tsd = s.regs.x18;
   // XNU writes the thread's port into its TSD slot along with the TSD base.
   *reinterpret_cast<uint32_t*>(s.regs.x18 + g_reg.mach_thread_self_offset) = th->thread_port;
@@ -122,8 +132,11 @@ void* host_thread_main(void* arg) {
   const bool hold = s.suspended && thread_registered(th);
   if (hold) __atomic_store_n(&th->suspend_count, 1, __ATOMIC_SEQ_CST);
   if (s.ready) sem_post(s.ready);
-  for (int32_t c; hold && (c = __atomic_load_n(&th->suspend_count, __ATOMIC_SEQ_CST)) > 0;)
+  for (int32_t c; hold && (c = __atomic_load_n(&th->suspend_count, __ATOMIC_SEQ_CST)) > 0 &&
+                  !__atomic_load_n(&th->terminating, __ATOMIC_SEQ_CST);)
     futex(&th->suspend_count, FUTEX_WAIT_PRIVATE, c);
+  // thread_terminate before its first instruction: it ends where a suspended thread stands.
+  if (__atomic_load_n(&th->terminating, __ATOMIC_SEQ_CST)) stop_if_suspended(th, nullptr);
   idroid_enter_guest_regs(&s.regs.x[0]);
 }
 
@@ -478,12 +491,15 @@ void kevent_request(bool manager) {
                                : (0x00040000 | 0x00004000 | 4 | kFlagKevent)});
 }
 
-int spawn(const GuestRegs& r, uint32_t port, bool suspended) {
+namespace {
+int start(Start* s) {
   sem_t ready;
-  if (sem_init(&ready, 0, 0)) return errno;
-  auto* s = new Start{r, port, ipc::kobject_key(port, mig::Kobj::kThread)};
+  if (sem_init(&ready, 0, 0)) {
+    int err = errno;
+    delete s;
+    return err;
+  }
   s->ready = &ready;
-  s->suspended = suspended;
   if (ThreadHost* cur = current_thread()) s->sigmask = cur->guest_sigmask;
   pthread_attr_t attr;
   pthread_attr_init(&attr);
@@ -503,6 +519,20 @@ int spawn(const GuestRegs& r, uint32_t port, bool suspended) {
   }
   sem_destroy(&ready);
   return err;
+}
+}  // namespace
+
+int spawn(const GuestRegs& r, uint32_t port, bool suspended) {
+  auto* s = new Start{r, port, ipc::kobject_key(port, mig::Kobj::kThread)};
+  s->suspended = suspended;
+  return start(s);
+}
+
+int spawn_state(const GuestState& st, uint32_t port) {
+  auto* s = new Start{GuestRegs{}, port, ipc::kobject_key(port, mig::Kobj::kThread)};
+  s->whole_state = true;
+  s->state = st;
+  return start(s);
 }
 
 // bsdthread_create(func, func_arg, stack, pthread, flags)

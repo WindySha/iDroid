@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Socket options that are read back: SO_NOSIGPIPE, the receive timeout, the type; and a
-// closed descriptor.
+// Socket options that are read back: SO_NOSIGPIPE, the receive timeout, the type, the buffer
+// sizes; and a closed descriptor. A buffer size reads back as it was set, up to
+// kern.ipc.maxsockbuf (SB_MAX, 8 MiB, on the firmware as on a Mac out of server performance
+// mode), where Linux reads back twice what it kept.
 #include <errno.h>
+#include <limits.h>
 #include <netinet/in.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -54,6 +57,20 @@ int main(void) {
   errno = 0;
   r = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, 4);
   REC("set RCVTIMEO, 4 bytes", "r=%d errno=%d", r, r ? errno : 0);
+
+  set_int("set RCVBUF 100000", fd, SO_RCVBUF, 100000);
+  get_int("RCVBUF after 100000", fd, SO_RCVBUF);
+  set_int("set RCVBUF 1", fd, SO_RCVBUF, 1);
+  get_int("RCVBUF after 1", fd, SO_RCVBUF);
+  set_int("set RCVBUF INT_MAX", fd, SO_RCVBUF, INT_MAX);
+  get_int("RCVBUF after INT_MAX", fd, SO_RCVBUF);
+  set_int("set RCVBUF 0", fd, SO_RCVBUF, 0);
+  set_int("set RCVBUF -1", fd, SO_RCVBUF, -1);
+  set_int("set SNDBUF 50000", fd, SO_SNDBUF, 50000);
+  get_int("SNDBUF after 50000", fd, SO_SNDBUF);
+  errno = 0;
+  r = setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &tv, 2);
+  REC("set SNDBUF, 2 bytes", "r=%d errno=%d", r, r ? errno : 0);
 
   close(fd);
   get_int("ERROR of a closed descriptor", fd, SO_ERROR);

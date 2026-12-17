@@ -176,8 +176,9 @@ ThreadHost* live_find(uint32_t port) {
     ThreadHost* th = slot.load(std::memory_order_acquire);
     if (th && __atomic_load_n(&th->thread_port, __ATOMIC_ACQUIRE) == port) return th;
   }
-  // task_threads can hand out another name for a thread whose own name was dropped: it
-  // names the same port, whose stable key the thread keeps.
+  // task_threads can hand out another name for a thread whose own name was dropped, and a
+  // right moved through a message (thread_create_running's reply) comes back under a new one:
+  // each names the same port, whose stable key the thread keeps.
   uint64_t key = ipc::kobject_key(port, mig::Kobj::kThread);
   if (!key) return nullptr;
   for (auto& slot : g_live) {
@@ -193,18 +194,33 @@ long futex(int32_t* word, int op, int32_t val, const struct timespec* ts = nullp
 
 int32_t load(const int32_t* w) { return __atomic_load_n(w, __ATOMIC_SEQ_CST); }
 
+// thread_terminate: the thread ends here, never back in guest code. Its port dies, as
+// bsdthread_terminate's does.
+[[noreturn]] void thread_end(ThreadHost* th) {
+  ipc::kobject_destroy_key(__atomic_load_n(&th->thread_port_key, __ATOMIC_ACQUIRE));
+  __atomic_store_n(&th->stopped, 1, __ATOMIC_SEQ_CST);
+  futex(&th->stopped, FUTEX_WAKE_PRIVATE, INT32_MAX);
+  // The main thread: a host leader that exits turns the process into a zombie in /proc.
+  if (gettid() == getpid())
+    for (;;) pause();
+  thread_retire();
+  pthread_exit(nullptr);
+}
+
 // Stands still with the guest registers `uc` while the thread is suspended.
 void park(ThreadHost* th, ucontext_t* uc) {
   int saved = errno;
   for (;;) {
+    if (load(&th->terminating)) thread_end(th);
     th->stopped_uc = uc;
     __atomic_store_n(&th->stopped, 1, __ATOMIC_SEQ_CST);
     futex(&th->stopped, FUTEX_WAKE_PRIVATE, INT32_MAX);
-    for (int32_t c; (c = load(&th->suspend_count)) > 0;) futex(&th->suspend_count, FUTEX_WAIT_PRIVATE, c);
+    for (int32_t c; (c = load(&th->suspend_count)) > 0 && !load(&th->terminating);)
+      futex(&th->suspend_count, FUTEX_WAIT_PRIVATE, c);
     __atomic_store_n(&th->stopped, 0, __ATOMIC_SEQ_CST);
     // A suspend between the count reaching 0 and `stopped` clearing saw the thread stopped:
     // it stays so.
-    if (load(&th->suspend_count) == 0) break;
+    if (load(&th->suspend_count) == 0 && !load(&th->terminating)) break;
   }
   errno = saved;
 }
@@ -547,7 +563,7 @@ inline void call_leave(ThreadHost* th, ucontext_t* uc) {
 }  // namespace
 
 void stop_if_suspended(ThreadHost* th, ucontext_t* uc) {
-  if (load(&th->suspend_count) > 0) park(th, uc);
+  if (load(&th->suspend_count) > 0 || load(&th->terminating)) park(th, uc);
 }
 
 int thread_suspend_port(uint32_t port) {
@@ -572,6 +588,29 @@ int thread_suspend_port(uint32_t port) {
   __atomic_fetch_sub(&th->suspend_count, 1, __ATOMIC_SEQ_CST);
   futex(&th->suspend_count, FUTEX_WAKE_PRIVATE, INT32_MAX);
   return 5;  // KERN_FAILURE
+}
+
+int thread_terminate_port(uint32_t port) {
+  ThreadHost* th = live_find(port);
+  if (!th) return 4;  // KERN_INVALID_ARGUMENT
+  if (__atomic_exchange_n(&th->terminating, 1, __ATOMIC_SEQ_CST)) return 37;  // KERN_TERMINATED
+  // Where a suspended thread would stand, it ends instead (one parked already, now).
+  __atomic_fetch_add(&th->suspend_count, 1, __ATOMIC_SEQ_CST);
+  futex(&th->suspend_count, FUTEX_WAKE_PRIVATE, INT32_MAX);
+  if (th == g_tls_th) return 0;  // on its way out of this call
+  const int32_t tid = th->host_tid;
+  for (int tries = 0; tries < 500; ++tries) {
+    if (load(&th->stopped)) return 0;
+    int32_t in = 1;
+    if (__atomic_compare_exchange_n(&th->call_state, &in, 2, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ||
+        in == 2)
+      return 0;  // ends as its call returns
+    if (syscall(SYS_tgkill, getpid(), tid, kSuspendSignal) != 0 && errno == ESRCH) return 0;
+    struct timespec ts = {0, 2 * 1000 * 1000};
+    futex(&th->stopped, FUTEX_WAIT_PRIVATE, 0, &ts);
+  }
+  logf("ikernel: thread_terminate: thread %d did not stop in a second", tid);
+  return 0;
 }
 
 int thread_resume_port(uint32_t port) {
@@ -931,6 +970,7 @@ ThreadHost* thread_prepare() {
   th->host_tpidr = tpidr;
   th->host_tid = static_cast<int32_t>(gettid());
   th->suspend_count = 0;
+  th->terminating = 0;
   th->stopped = 0;
   th->stopped_uc = nullptr;
   th->call_state = 0;
