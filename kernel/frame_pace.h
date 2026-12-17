@@ -51,12 +51,14 @@ class FramePace {
   static constexpr uint32_t kPauseRefreshes = 3;
   static constexpr uint32_t kDeepest = 7;
 
-  // The most refreshes after the one it asked for that a picture is kept for.
+  // The most refreshes after the one it asked for that a picture is kept for: those that end
+  // within kWayNs of the frame's beat, the refresh asked for being the first after it. None
+  // where that refresh is already the whole of it, a screen of 30 Hz or slower.
   static uint32_t most(uint64_t period_ns) {
     if (!period_ns) return 0;
     // A period a little longer than its nominal one is still that rate's.
     const uint64_t whole = (kWayNs + period_ns / 8) / period_ns;
-    return whole < 2 ? 1 : whole - 1 > kDeepest ? kDeepest : static_cast<uint32_t>(whole - 1);
+    return whole < 2 ? 0 : whole - 1 > kDeepest ? kDeepest : static_cast<uint32_t>(whole - 1);
   }
 
   // A swap given at `given_ns` asks for its picture on the glass at `asked_ns`, of a screen

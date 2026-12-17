@@ -1152,6 +1152,34 @@ static void test_swap() {
   check(true, true, false, true, Result::Held, 12);
   check(true, true, true, false, Result::Copied, 123);
   check(true, true, true, true, Result::Released, 123);
+
+  // The swap asked of a host that may be from before its id and time (ask_swap): `answers` are
+  // the host's, in order, to the forms asked, w the whole request and p the one without them.
+  constexpr int32_t kRefused = static_cast<int32_t>(0xe00002c2), kLost = static_cast<int32_t>(0xe00002d8);
+  auto asked = [&](std::initializer_list<int32_t> answers, bool* plain, int32_t want, const char* forms) {
+    std::string got;
+    auto next = answers.begin();
+    const int32_t result = gpulink::ask_swap(
+        [&](bool whole) {
+          got += whole ? 'w' : 'p';
+          return next != answers.end() ? *next++ : -1;
+        },
+        kRefused, plain);
+    expect("swap asked: the result", result, want);
+    expect("swap asked: the forms it was asked in", got == forms ? 1 : 0, 1);
+  };
+  bool plain = false;
+  asked({0}, &plain, 0, "w");
+  expect("swap asked: a host that takes the whole request is asked nothing else", plain ? 1 : 0, 0);
+  asked({kLost}, &plain, kLost, "w");
+  expect("swap asked: a lost reply is not asked again in any form", plain ? 1 : 0, 0);
+  asked({kRefused, kRefused}, &plain, kRefused, "wp");
+  expect("swap asked: a request refused in both forms says nothing of the host", plain ? 1 : 0, 0);
+  asked({kRefused, 0}, &plain, 0, "wp");
+  expect("swap asked: a host that refuses the whole request takes it without the id and time", plain ? 1 : 0, 1);
+  asked({0}, &plain, 0, "p");
+  asked({kLost}, &plain, kLost, "p");
+  expect("swap asked: and is asked that way from then on", plain ? 1 : 0, 1);
 }
 
 // AppleKeyStore selector 17 (aks_get_device_state) and 35 (aks_get_extended_device_state, read by

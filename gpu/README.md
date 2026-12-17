@@ -452,7 +452,8 @@ and SurfaceFlinger. Three things keep the frames one to a refresh on that way:
   present time, so a picture that is early waits for its refresh. How many refreshes after
   the one asked for a picture is shown follows what the way takes: more at once when a
   picture is sent too late for its refresh, fewer only after seconds without that, and never
-  more than two sixtieths of a second in all (one refresh more at 60 Hz, three at 120 Hz).
+  more than two sixtieths of a second in all (one refresh more at 60 Hz, three at 120 Hz,
+  none at 50 Hz or slower).
   `ikernel --no-frame-pace` shows every picture as soon as it can be; `--log frames` prints
   each swap's `frame pace:` line.
 - **A frame's transaction is its buffer and nothing else** (`app/jni/display.c`): the
@@ -460,6 +461,14 @@ and SurfaceFlinger. Three things keep the frames one to a refresh on that way:
   change. That is the kind of transaction SurfaceFlinger takes while the frame's GPU work
   is still going, leaving the display to wait for its fence, so a frame has until the
   display's deadline rather than the compositor's wake-up some milliseconds before it.
+
+Each side says what it does, so an ikernel, a host and an app of different builds still show
+frames. The app says in 'IDSH' whether it tells glass times and keeps frames to their times. A
+host from before the swap's id and time refuses a swap that carries them, and is asked again
+without them (`kernel/gpu_link.h`, `ask_swap`); the swaps it shows are reported to iOS with no
+time, as the panel link's are, so the beat runs as it did before. And the host tells a frame's
+swap only where it knows whose the image is (`gpu/host/swap_images.hpp`): one that may be the
+late picture of a present whose wait gave up goes to the screen with no time and as no swap's.
 
 ## Finding out what happens
 

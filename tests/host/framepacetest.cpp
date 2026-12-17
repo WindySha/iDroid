@@ -58,7 +58,9 @@ int main() {
   check(FramePace::most(k120) == 3, "at 120 Hz three: the same two sixtieths from the beat");
   check(FramePace::most(k120 + 20000) == 3, "a period a little over its nominal one is the same rate's");
   check(FramePace::most(1000000000ull / 240) == FramePace::kDeepest, "and no more than kDeepest");
-  check(FramePace::most(1000000000ull / 30) == 1, "a slow screen keeps one");
+  check(FramePace::most(1000000000ull / 50) == 0, "at 50 Hz none: a second refresh ends past the two sixtieths");
+  check(FramePace::most(1000000000ull / 30) == 0, "nor at 30 Hz, where the refresh asked for is all of them");
+  check(FramePace::most(1000000000ull / 24) == 0, "nor on a slower screen");
   check(FramePace::most(0) == 0, "no period, no pace");
 
   {
@@ -99,6 +101,23 @@ int main() {
     check(even, "heavy frames are each shown a refresh after the one they asked for");
     check(s.frame(45 * kMs, &shown) == 1 && shown == 2, "one too slow for that is shown as it comes");
     check(s.pace.later() == 1, "and at 60 Hz the pace goes no deeper");
+  }
+
+  // At 30 Hz the refresh a frame asks for is two sixtieths from its beat already: a late frame
+  // is shown as it comes, and the frames after it are kept to the refresh they ask for.
+  {
+    const uint64_t k30 = 1000000000ull / 30;
+    Stream s(k30);
+    uint32_t shown = 9;
+    check(s.frame(8 * kMs, &shown) == 0 && shown == 0, "at 30 Hz, a light frame first");
+    check(s.frame(40 * kMs, &shown) == 0 && shown == 1, "a late frame is shown a refresh late");
+    check(s.pace.later() == 0, "and the pace stays at the refresh asked for");
+    const uint64_t asks = s.asked();
+    check(s.pace.not_before(asks, s.beat + 4 * kMs, k30) == asks - k30 / 4, "so the next picture's time is its own refresh's");
+    check(s.frame(8 * kMs, &shown) == 0 && shown == 0, "and a light frame after the late one is shown as it asked");
+    bool as_asked = true;
+    for (int i = 0; i < 50; ++i) as_asked = as_asked && s.frame((i % 2 ? 45 : 12) * kMs) == 0;
+    check(as_asked && s.pace.later() == 0, "however many frames are late");
   }
 
   // A picture sent just inside the time the screen needs is late; one just outside is not.
@@ -191,6 +210,8 @@ int main() {
     check(pace.later() == 3, "three at 120 Hz");
     const uint64_t asks = 5100 * kMs;
     check(pace.not_before(asks, 5031 * kMs, k60) == asks + k60 - k60 / 4, "one at 60 Hz");
+    const uint64_t k30 = 1000000000ull / 30;
+    check(pace.not_before(asks + k30, 5100 * kMs, k30) == asks + k30 - k30 / 4, "none at 30 Hz");
   }
 
   printf("%s\n", failures ? "FAILED" : "done");

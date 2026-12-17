@@ -111,7 +111,8 @@ struct Shown {
 // Waits up to `timeout_ms` for swaps the screen has shown and writes up to `max` of them, oldest
 // first, on a connection of the calling thread's own (`*link`, -1 before the first call; the
 // caller closes it): how many, 0 after the wait; -1 where no host answers (there is none, or it
-// is gone), -2 where the host tells of no swap (it has no display of its own).
+// is gone), -2 where the host tells of no swap (it has no display of its own, or is from before
+// kShown).
 int shown(int* link, Shown* out, int max, uint32_t timeout_ms);
 
 // The single-layer case with no outstanding release from the previous swap. `swap` and

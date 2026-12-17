@@ -43,6 +43,7 @@
 
 #include "display_gate.hpp"
 #include "display_link.h"
+#include "swap_images.hpp"
 
 class DisplayOut {
  public:
@@ -82,19 +83,20 @@ class DisplayOut {
     std::lock_guard<std::mutex> hold(lock_);
     ++presented_;
     hidden_ = false;
-    if (!swap) return;
-    presents_.push_back({swap, mono_ns(), not_before_ns});
-    if (presents_.size() > kPresentsKept) presents_.pop_front();
+    if (swap) presents_.posted(swap, mono_ns(), not_before_ns);
   }
 
   // The present of `swap` makes no frame (the device refused it).
   void forget_presented(uint32_t swap) {
     std::lock_guard<std::mutex> hold(lock_);
-    for (auto it = presents_.begin(); it != presents_.end(); ++it)
-      if (it->swap == swap) {
-        presents_.erase(it);
-        break;
-      }
+    if (swap) presents_.refused(swap);
+  }
+
+  // The present of `swap` was not seen drawn for as long as it was waited for: its frame may
+  // come yet, after the next present's was asked for (swap_images.hpp).
+  void note_undrawn(uint32_t swap) {
+    std::lock_guard<std::mutex> hold(lock_);
+    if (swap) presents_.undrawn(swap);
   }
 
   // A swap whose frame the screen has shown: when the panel lit it (CLOCK_MONOTONIC nanoseconds;
@@ -211,28 +213,6 @@ class DisplayOut {
     return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
   }
 
-  // The swap whose present made the image queued at `queued_ns` (lock_ held): 0 where none is
-  // known. Presents come one at a time, each waiting for its picture, and each one drawn queues
-  // one image, in their order. The image's time is when the device queued it, on the clock the
-  // presents were noted by (the window's default: CLOCK_MONOTONIC as the buffer is queued), so
-  // a present whose image never came (the device drew none, or the queue replaced it) is told
-  // from the one before this image: the next present was already posted when this was queued.
-  // A time that cannot be one of that clock's is not gone by; then no more than one present is
-  // taken to wait for its image.
-  // `*not_before_ns`: the time its present gave for the frame (0: none).
-  uint32_t swap_of_image_locked(int64_t queued_ns, uint64_t* not_before_ns) {
-    *not_before_ns = 0;
-    if (presents_.empty()) return 0;
-    const bool timed = queued_ns >= presents_.front().posted_ns - 1000000000LL && queued_ns <= mono_ns();
-    while (presents_.size() > 1 && (timed ? presents_[1].posted_ns <= queued_ns : presents_.size() > 2))
-      presents_.pop_front();
-    if (timed && presents_.front().posted_ns > queued_ns) return 0;  // an image of a present not noted
-    const uint32_t swap = presents_.front().swap;
-    *not_before_ns = presents_.front().not_before_ns;
-    presents_.pop_front();
-    return swap;
-  }
-
   void shown_locked(const Shown& shown) {
     shown_.push_back(shown);
     if (shown_.size() > kShownKept) shown_.pop_front();  // no one asks
@@ -327,10 +307,13 @@ class DisplayOut {
       close(fence);
       fence = -1;
     }
+    // The swap whose present made the image, by when the device queued it (the window's
+    // default time: CLOCK_MONOTONIC as the buffer is queued), and the time that present gave for
+    // the frame: 0 where none is known (swap_images.hpp).
     int64_t queued_ns = 0;
     AImage_getTimestamp(image, &queued_ns);
     uint64_t not_before_ns = 0;
-    const uint32_t swap = swap_of_image_locked(queued_ns, &not_before_ns);
+    const uint32_t swap = presents_.image(queued_ns, mono_ns(), &not_before_ns);
     AHardwareBuffer* buffer = nullptr;
     if (link_ < 0 || !showing_ || hidden_ || AImage_getHardwareBuffer(image, &buffer) != AMEDIA_OK || !buffer) {
       AImage_deleteAsync(image, fence);
@@ -597,16 +580,11 @@ class DisplayOut {
   uint32_t seq_ = 0;
   // The presents whose frames have yet to come, the frames the app has yet to tell of, and the
   // swaps shown that no one has been told of.
-  struct Present {
-    uint32_t swap;
-    int64_t posted_ns;
-    uint64_t not_before_ns;  // the time the screen is not to show its frame before (0: none)
-  };
-  static constexpr size_t kPresentsKept = 16, kShownKept = 64;
+  static constexpr size_t kShownKept = 64;
   // The app says a frame is on the glass a refresh or two after it took it: some three frames
   // wait at 120 Hz.
   static constexpr size_t kFramesAwaited = 8;
-  std::deque<Present> presents_;
+  SwapImages presents_;
   std::map<uint32_t, uint32_t> frame_swaps_;  // a frame's sequence to its swap
   std::deque<Shown> shown_;
   std::condition_variable shown_changed_;

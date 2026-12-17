@@ -1695,6 +1695,7 @@ struct FrameInfo {
   uint32_t mask = 0;          // the values the client wants
   bool on = false;            // the notification is
   bool carried = false;       // a thread of this process carries the host's reports
+  bool untold = false;        // the host has none to carry: the swaps it shows are told of here
   // The presentation time each of the last swaps asked for, to tell it back.
   struct Asked {
     uint32_t swap;
@@ -1712,6 +1713,12 @@ FrameInfo g_frame_info;
 
 // Whether the display can tell when a swap was on the glass: where the GPU's host shows them.
 bool frame_info_told() { return gpu::hosted() && !gpu::kept_from_here(); }
+
+// Whether the host tells nothing of the swaps it shows (carry_frame_info).
+bool frame_info_untold() {
+  std::lock_guard<std::mutex> hold(g_frame_info.lock);
+  return g_frame_info.untold;
+}
 
 // A swap was given: what it asked for is told back with its report.
 void frame_info_asked(uint32_t swap, uint64_t requested) {
@@ -1825,8 +1832,13 @@ void* carry_frame_info(void*) {
       if (link >= 0) close(link);
       link = -1;
       // A host with no display of its own shows no swap, ever: they all go the panel link's
-      // way, and are reported there. One that is gone may come back.
-      if (n == -2) return nullptr;
+      // way, and are reported there. So are the swaps a host from before kShown shows, which
+      // it tells nothing of. One that is gone may come back.
+      if (n == -2) {
+        std::lock_guard<std::mutex> hold(g_frame_info.lock);
+        g_frame_info.untold = true;
+        return nullptr;
+      }
       std::this_thread::sleep_for(std::chrono::seconds(1));
       continue;
     }
@@ -1982,8 +1994,9 @@ bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool c
   if (!swap && g_front_on_host.load()) gpu::present_surface(0);
   g_front_on_host.store(on_host);
   if (!on_host) hostlink::changed();
-  // The host's screen tells of its swaps itself (carry_frame_info); of any other nothing does.
-  if (!on_host) frame_info_tell(swap_id, 0, 0);
+  // The host's screen tells of its swaps itself (carry_frame_info); of any other nothing does,
+  // nor of those an older host shows.
+  if (!on_host || frame_info_untold()) frame_info_tell(swap_id, 0, 0);
   return copied;
 }
 

@@ -3558,11 +3558,16 @@ class Host {
       return kIOReturnUnsupported;
     }
     const bool drawn = state == CopyState::kDrawn;
-    if (drawn)
+    if (drawn) {
       *copied = 1;
-    else if (++presents_not_drawn_ <= 10 || presents_not_drawn_ % 256 == 0)
-      say("the display: no copy of surface %u's present after %d ms (%llu so far)", surface, kPresentDrawnMs,
-          (unsigned long long)presents_not_drawn_.load());
+    } else {
+      // Its picture may be drawn yet, after the next present is posted: the display then cannot
+      // tell that frame from the next present's.
+      display_out_->note_undrawn(swap);
+      if (++presents_not_drawn_ <= 10 || presents_not_drawn_ % 256 == 0)
+        say("the display: no copy of surface %u's present after %d ms (%llu so far)", surface, kPresentDrawnMs,
+            (unsigned long long)presents_not_drawn_.load());
+    }
     hold.unlock();
     // Placement also needs the measured work when performance hints are disabled.
     const uint64_t now = since_ns ? record_now_ns() : 0;

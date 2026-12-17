@@ -90,7 +90,9 @@ enum Op : uint32_t {
   // One wait, one present and one release, in order. in[0..2] as kPresent,
   // in[3..5] as kEventWait and in[6..7] as kEventSignal; in[8..9], where given, as
   // kPresent's in[3..4]. out[0] is SwapResult.
-  // An older host returns kIOReturnUnsupported before touching any event.
+  // An older host returns kIOReturnUnsupported before touching any event. One from before
+  // in[8..9] takes eight scalars and no other count: it answers ten kIOReturnBadArgument, also
+  // before touching any event, and is asked again with eight (ask_swap).
   kSwap = 15,
   // The swaps the screen has shown, which a phone's framebuffer driver tells the compositor of
   // (its frame info, kernel/iokit.cpp): returns once the app that shows the display's pictures
@@ -122,6 +124,23 @@ SwapResult run_swap(Wait wait, Present present, Signal signal) {
   if (!present(&copied)) return SwapResult::Panel;
   if (!copied) return SwapResult::Held;
   return signal() ? SwapResult::Released : SwapResult::Copied;
+}
+
+// A kSwap asked of a host that may be from before the swap's id and time (in[8..9]).
+// `ask(whole)` gives the request, with those two scalars or without, and returns the host's
+// result. That host answers the whole request `refused` (kIOReturnBadArgument) before it touches
+// an event, so the swap is given it once more without them, and `*plain` keeps that this host
+// takes no more: the swaps after it are asked that way at once. Any other result is the swap's
+// and stands: a reply that was lost may follow a present that was done, and nothing is asked
+// twice for it.
+template <class Ask>
+int32_t ask_swap(Ask ask, int32_t refused, bool* plain) {
+  if (*plain) return ask(false);
+  const int32_t result = ask(true);
+  if (result != refused) return result;
+  const int32_t again = ask(false);
+  if (again != refused) *plain = true;
+  return again;
 }
 
 struct Request {
