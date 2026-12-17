@@ -297,14 +297,14 @@ class DisplayOut {
     }
     // The swap whose present made the image, by when the device queued it (the window's
     // default time: CLOCK_MONOTONIC as the buffer is queued), and the time that present gave for
-    // the frame: 0 where none is known. Where that time says nothing (`by_time` false), the swap
-    // is one to report as shown and no more. Of every image taken, before any is dropped: the
-    // images are told apart by their order too (swap_images.hpp).
+    // the frame: 0 where none is known. Where more than one present may have made it (`sure`
+    // false), the swap is one to report as shown and no more. Of every image taken, before any
+    // is dropped: the images are told apart by their order too (swap_images.hpp).
     int64_t queued_ns = 0;
     AImage_getTimestamp(image, &queued_ns);
     uint64_t not_before_ns = 0;
-    bool by_time = false;
-    const uint32_t swap = presents_.image(queued_ns, mono_ns(), &not_before_ns, &by_time);
+    bool sure = false;
+    const uint32_t swap = presents_.image(queued_ns, mono_ns(), &not_before_ns, &sure);
     // PanVK's acquire fence is not always signalled cleanly across MediaTek SurfaceFlinger;
     // wait here and publish without a fence only once the fence has signalled.
     if (panvk_ && fence >= 0) {
@@ -348,7 +348,7 @@ class DisplayOut {
       if (ok) sent_.insert(id);
     }
     const uint32_t seq = ++seq_;
-    const bool timed = swap && by_time && tells_glass_times_;
+    const bool timed = swap && sure && tells_glass_times_;
     // The frame's time goes ahead of it, to an app that keeps frames to their times.
     if (ok && not_before_ns && paces_frames_) {
       DisplayPacket p = {kDisplayFrameTime, seq, static_cast<uint32_t>(not_before_ns),
@@ -385,7 +385,7 @@ class DisplayOut {
     if (fence >= 0) close(fence);
     held_[seq] = image;
     // The swap is told of once the app says its frame is on the glass; at once, with no time,
-    // where the app does not say, or the image's time did not say whose it is.
+    // where the app does not say, or the image is not its present's for certain.
     if (timed) {
       frame_swaps_[seq] = swap;
       // A frame the app has not told of with this many after it is one it will not tell of
