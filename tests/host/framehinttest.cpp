@@ -49,6 +49,7 @@ struct Fake {
   std::vector<std::string> log;
   std::map<int32_t, std::string> guests;  // iOS's threads that stand, by id, with their names
   bool refuse_guests = false;             // a session with any of them in it is refused
+  int guest_reads = 0;                    // names of iOS's threads read
 };
 
 Fake* g;
@@ -76,6 +77,7 @@ bool has_refused_tid(const int32_t* tids, size_t size) {
   return false;
 }
 bool seam_guest_comm(int32_t tid, char (&comm)[64]) {
+  ++g->guest_reads;
   auto it = g->guests.find(tid);
   if (it == g->guests.end()) return false;
   snprintf(comm, sizeof comm, "%s\n", it->second.c_str());
@@ -684,6 +686,35 @@ void test_guest_session() {
   check(fake.closes == 1, "with none of iOS's threads left, its session closes");
 }
 
+// Where placement scans bring this process's threads, those wait, once due, for the scan's
+// snapshot, frame after frame. iOS's threads keep their own two-second clock all the same: one
+// that ended still leaves the guest's session, and their names are not read at every frame.
+void test_guest_with_placement_scans() {
+  Fake fake;
+  g = &fake;
+  fake.self = 10;
+  fake.threads = {10, 11};
+  fake.guests = {{500, "SpringBoard"}, {501, "backboardd"}};
+  FrameHint hint(seam_say, test_seams(), &fake);
+  auto frame = [&] { hint.report(4000000, 8000000, true, true); };
+  hint.add_guest(500);
+  hint.add_guest(501);
+  frame();
+  check(fake.scans == 1 && fake.made.size() == 2 && fake.made[1] == std::vector<int32_t>({500, 501}),
+        "with placement scans iOS's threads get their session at the first frame");
+  const int reads = fake.guest_reads;
+  fake.guests.erase(500);
+  fake.now += 2100000000;
+  for (int i = 0; i < 10; ++i) {
+    frame();
+    fake.now += 8000000;
+  }
+  check(fake.scans == 1 && fake.sets == 1, "this process's threads wait for a placement scan");
+  check(fake.set_to.size() == 1 && fake.set_to[0] == std::vector<int32_t>({501}),
+        "a guest thread that ended leaves the session with no placement scan");
+  check(fake.guest_reads - reads == 2, "iOS's threads are read once in two seconds, not at every frame");
+}
+
 void test_guest_resume_and_refusal() {
   Fake fake;
   g = &fake;
@@ -955,6 +986,7 @@ int main() {
   test_live_tid_retry_on_transient_exit();
   test_concurrent_rename_during_adpf_selection();
   test_guest_session();
+  test_guest_with_placement_scans();
   test_guest_resume_and_refusal();
   test_guest_capped_session_follows();
   test_guest_no_retry_while_threads_stand();

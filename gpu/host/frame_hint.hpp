@@ -209,7 +209,8 @@ class FrameHint {
       }
     }
     if (unsupported_) return;
-    // iOS's threads keep their own clock: a placement scan's wait leaves this process's due.
+    // iOS's threads keep a clock of their own: this process's, once due, can wait frames on end
+    // for a placement scan's snapshot, and theirs are not read again at each of those frames.
     if (guests_changed_ || guests_at_ < 0 || now - guests_at_ >= kThreadRefreshNs) update_guests(now);
     if (!session_ && !guest_session_) return;
     const int64_t effective_target = (period_ns * 3) / 4;
