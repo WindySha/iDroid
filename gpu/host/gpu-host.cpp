@@ -3559,6 +3559,8 @@ class Host {
     }
     const bool drawn = state == CopyState::kDrawn;
     if (drawn) {
+      // Its image is queued about now: the display tells the frames' swaps by that.
+      display_out_->note_drawn(swap);
       *copied = 1;
     } else {
       // Its picture may be drawn yet, after the next present is posted: the display then cannot

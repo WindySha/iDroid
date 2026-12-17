@@ -468,7 +468,8 @@ host from before the swap's id and time refuses a swap that carries them, and is
 without them (`kernel/gpu_link.h`, `ask_swap`); the swaps it shows are reported to iOS with no
 time, as the panel link's are, so the beat runs as it did before. And the host tells a frame's
 swap only where it knows whose the image is (`gpu/host/swap_images.hpp`): one that may be the
-late picture of a present whose wait gave up goes to the screen with no time and as no swap's.
+late picture of any present whose wait gave up goes to the screen with no time and as no
+swap's, and where an image's time cannot say whose it is, its swap is reported with no time.
 
 ## Finding out what happens
 
