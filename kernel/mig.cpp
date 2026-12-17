@@ -1541,9 +1541,14 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
     case gen::MIG_thread_resume:
       n = r.simple(thread_resume_port(rq.remote));
       return 0;
-    case gen::MIG_thread_terminate:  // how thread_create_running's threads end
+    case gen::MIG_thread_terminate: {  // how thread_create_running's threads end
       n = r.simple(kind == Kobj::kThread ? thread_terminate_port(rq.remote) : KERN_INVALID_ARGUMENT);
+      // The libsystem stub moves the send right in (thread_act_consume_ref_t): XNU's copyin
+      // takes it from the caller's space, whatever the answer. A stub that copies it (an
+      // app's own) keeps it, a dead name once the thread has ended.
+      if ((rq.bits & 0x1f) == 17 /*MACH_MSG_TYPE_MOVE_SEND*/) ipc::port_deallocate(rq.remote);
       return 0;
+    }
     case gen::MIG_thread_get_state_to_user: {
       // (flavor, old_stateCnt) -> old_stateCnt, old_state[old_stateCnt]
       uint32_t flavor = arg<uint32_t>(rq, 0), count = arg<uint32_t>(rq, 4);

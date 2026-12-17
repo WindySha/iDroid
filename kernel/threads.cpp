@@ -96,6 +96,7 @@ void* host_thread_main(void* arg) {
   delete static_cast<Start*>(arg);
   ThreadHost* th = thread_prepare();
   guest_signals_set_mask(th, s.sigmask);
+  th->pthread_made = !s.whole_state;
   th->thread_port_key = s.port_key;
   __atomic_store_n(&th->thread_port, s.port, __ATOMIC_RELEASE);
   ILOG(kTrap, "  thread port %#x is host tid %d", s.port, th->host_tid);
@@ -132,11 +133,8 @@ void* host_thread_main(void* arg) {
   const bool hold = s.suspended && thread_registered(th);
   if (hold) __atomic_store_n(&th->suspend_count, 1, __ATOMIC_SEQ_CST);
   if (s.ready) sem_post(s.ready);
-  for (int32_t c; hold && (c = __atomic_load_n(&th->suspend_count, __ATOMIC_SEQ_CST)) > 0 &&
-                  !__atomic_load_n(&th->terminating, __ATOMIC_SEQ_CST);)
+  for (int32_t c; hold && (c = __atomic_load_n(&th->suspend_count, __ATOMIC_SEQ_CST)) > 0;)
     futex(&th->suspend_count, FUTEX_WAIT_PRIVATE, c);
-  // thread_terminate before its first instruction: it ends where a suspended thread stands.
-  if (__atomic_load_n(&th->terminating, __ATOMIC_SEQ_CST)) stop_if_suspended(th, nullptr);
   idroid_enter_guest_regs(&s.regs.x[0]);
 }
 

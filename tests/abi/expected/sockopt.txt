@@ -17,7 +17,8 @@ RCVBUF after 100000: r=0 len=4 value=100000
 set RCVBUF 1: r=0 errno=0
 RCVBUF after 1: r=0 len=4 value=1
 set RCVBUF INT_MAX: r=0 errno=0
-RCVBUF after INT_MAX: r=0 len=4 value=8388608
+kern.ipc.maxsockbuf: r=0 len=4
+RCVBUF after INT_MAX: r=0 len=4 kern.ipc.maxsockbuf
 set RCVBUF 0: r=-1 errno=22
 set RCVBUF -1: r=-1 errno=22
 set SNDBUF 50000: r=0 errno=0

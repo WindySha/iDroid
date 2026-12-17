@@ -13,6 +13,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -25,6 +26,7 @@
 #include "../../kernel/mig.h"
 #include "../../kernel/proc.h"
 #include "../../kernel/signals.h"
+#include "../../kernel/threads.h"
 #include "../../kernel/vm.h"
 
 namespace idroid {
@@ -117,6 +119,8 @@ int port_extract_right(int task, int32_t expected_pid, uint32_t name, uint32_t d
 }
 mig::Kobj kobject_of(uint32_t, uint64_t*) { return mig::Kobj::kNone; }
 uint32_t kobject_port(mig::Kobj, uint64_t) { return 0; }
+void kobject_destroy(uint32_t) {}
+void kobject_destroy_key(uint64_t) {}
 static uint32_t owned_thread;
 static uint32_t owned_self;
 // A thread's port as copyout_send hands it out again after the thread dropped its own right:
@@ -137,6 +141,10 @@ bool port_space_basic_info(int, uint32_t& table_size, uint32_t& inuse) { table_s
 void set_reclaim_buffer(uint64_t, uint64_t) {}
 bool get_reclaim_buffer(int, uint64_t*, uint64_t*) { return false; }
 }  // namespace ipc
+
+namespace threads {
+int spawn_state(const GuestState&, uint32_t) { return EAGAIN; }
+}  // namespace threads
 
 namespace proc {
 int32_t self_pid() { return getpid(); }

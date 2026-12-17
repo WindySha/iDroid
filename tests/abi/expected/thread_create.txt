@@ -13,4 +13,13 @@ create, unified a word short: kr=4
 create, flavor 0x63: kr=4
 create, ARM_NEON_STATE64: kr=4
 terminate the task port: kr=0x4
+create a thread that receives: kr=0
+terminate it in the receive: kr=0
+send to its port after: kr=0
+messages queued on it: kr=0 count=1
+the ended thread took one: no
+received here: kr=0 id=4242
+terminate a pthread's thread: kr=53
+it goes on and returns: yes
+terminate a workqueue thread: kr=53
 end: reached

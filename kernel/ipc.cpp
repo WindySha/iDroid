@@ -1558,6 +1558,12 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
   // now, the receive ends with MACH_RCV_PORT_CHANGED, as XNU's does.
   uint32_t slept_on = 0, slept_gen = 0, slept_moves = 0;
   while (true) {
+    // thread_terminate has interrupted the wait (kTerminateSignal): the thread ends without
+    // taking a message, which stays for another receiver, as XNU's aborted wait leaves it.
+    if (thread_ending()) {
+      if (out_more) *out_more = false;
+      return MACH_RCV_INTERRUPTED;
+    }
     uint32_t seq = 0;
     Port* waitp_ptr = nullptr;
     Msg* got = nullptr;
@@ -3465,9 +3471,6 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
       uint64_t reply_notifier = 0;
       mig::serve(c, kind, rq, reply, sizeof reply, &rsize, &reply_notifier);
       ILOG(kTrap, "  kobject %d id %u -> reply %u", static_cast<int>(kind), a.id, rsize);
-      // A right moved in as the destination is the kernel's now: gone from the caller's space,
-      // as XNU's copyin takes it (thread_terminate's stub moves its thread's send right).
-      if (remote_disp == 17 || remote_disp == 18) port_deallocate(a.remote);
       uint32_t local_disp = (a.bits >> 8) & 0x1F;
       if ((a.local && rsize) || reply_notifier) {
         uint64_t r = kernel_send(rsize ? a.local : 0, local_disp, reply, rsize, reply_notifier);
