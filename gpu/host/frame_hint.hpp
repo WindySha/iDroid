@@ -44,12 +44,20 @@
 // (kernel/gpu_link.h's kFrameThread): the thread that gives the compositor's swaps, and the main
 // thread of each process iOS spawned as an app, which XNU runs at user-interactive QoS. They go
 // in a second session, so that they displace none of this process's, with the same target and
-// reports: Android then holds SpringBoard's main thread at uclamp_min 722 and the render thread at
-// 480 while frames run long, where both had 0. Swipes across the Home Screen, App Library and
-// Control Center on the Pixel 9's 60 Hz panel missed 17.0% of refreshes against 17.7% before
-// (three boots against five, alternating, three runs a boot), fewer than the boot beside it each
-// time; the phone was charging and in a light skin-temperature throttle that held its middle
-// cores to 1.9 GHz (**measured** 2026-12-15).
+// reports: Android then holds SpringBoard's main thread and the thread that gives the swaps at a
+// uclamp_min of about 700 while frames run long, where both had 0. Swipes across the Home
+// Screen, App Library and Control Center on the Pixel 9's panel, held at 60 Hz, then showed a
+// scroll's first frame 121 ms after the touch at the median against 142 ms, and missed 1.6% of
+// refreshes while content moved against 2.7% (fifteen runs over five boots against eighteen
+// over six, boots alternating; **measured** 2026-12-16).
+//
+// That session is kept as this process's is. iOS's threads are forgotten when they end (a name
+// that changed is another thread's), and the session is asked for only when those that stand
+// change, whatever came of asking the last time. Where the service takes fewer threads than
+// stand, it gets the compositor's first, which every frame crosses and which is named only
+// once, then the apps' from the one named last; a refusal is tried again with the advertised
+// count if smaller, then halves down to one, for a session there is as for a first, and one
+// refused all the way down leaves the session as it was.
 //
 // Never hand over more than 32 ids, however many threads there are: a refusal is recoverable,
 // but one vendor's powerhal copies the ids into a 128-byte field (32 ids) without checking the
@@ -233,19 +241,26 @@ class FrameHint {
     note(now, actual_ns, drawn);
   }
 
-  // A thread of iOS's that carries the frame (kFrameThread): it joins the guest's session at the
-  // next frame reported. The latest kMaxSessionThreads named are kept.
-  void add_guest(int32_t tid) {
+  // A thread of iOS's that carries the frame (kFrameThread), `compositor` where it is the one
+  // that gives the compositor's swaps: it joins the guest's session at the next frame reported.
+  // Named threads are kept for as long as they stand, kMaxGuests of them at most: past that the
+  // app's named longest ago goes, and never the compositor's, which is named once.
+  void add_guest(int32_t tid, bool compositor = false) {
     char comm[64] = {};
     std::lock_guard<std::mutex> hold(lock_);
     if (!seams_.guest_comm(tid, comm)) return;
     for (auto it = guests_.begin(); it != guests_.end(); ++it) {
       if (it->tid != tid) continue;
+      if (it->comm == comm) compositor = compositor || it->compositor;
       guests_.erase(it);
       break;
     }
-    guests_.push_back({tid, comm});
-    if (guests_.size() > kMaxSessionThreads) guests_.erase(guests_.begin());
+    guests_.push_back({tid, comm, compositor});
+    if (guests_.size() > kMaxGuests) prune_guests();
+    if (guests_.size() > kMaxGuests) {
+      auto app = std::find_if(guests_.begin(), guests_.end(), [](const Guest& guest) { return !guest.compositor; });
+      guests_.erase(app != guests_.end() ? app : guests_.begin());
+    }
     guests_changed_ = true;
   }
 
@@ -256,6 +271,9 @@ class FrameHint {
   static constexpr size_t kTimes = 256;  // the frames of a second the summary's median is of
   // The most ids a session is ever handed (see the header): a vendor field of 128 bytes.
   static constexpr size_t kMaxSessionThreads = 32;
+  // The most of iOS's threads kept as named: more than a session takes, so that one left out
+  // of it is still there to take once others end.
+  static constexpr size_t kMaxGuests = 128;
 
   // What a test leaves out: the platform's own.
   void defaults() {
@@ -531,64 +549,86 @@ class FrameHint {
     return true;
   }
 
-  // The guest's session over the threads iOS named that still stand (add_guest): one whose name
-  // changed is gone, its id perhaps another thread's. A refused change leaves the session as it
-  // was; a refused first session is tried with the latest named half, down to one.
+  // Forgets the threads iOS named that are gone: one whose name changed is gone, its id perhaps
+  // another thread's.
+  void prune_guests() {
+    for (auto it = guests_.begin(); it != guests_.end();) {
+      char comm[64] = {};
+      if (!seams_.guest_comm(it->tid, comm) || it->comm != comm)
+        it = guests_.erase(it);
+      else
+        ++it;
+    }
+  }
+
+  // The order the guest's session takes iOS's threads in where it takes fewer than all: the
+  // compositor's, which every frame crosses, then the apps' from the one named last.
+  std::vector<int32_t> ranked_guests() const {
+    std::vector<int32_t> ranked;
+    ranked.reserve(guests_.size());
+    for (bool compositor : {true, false})
+      for (auto it = guests_.rbegin(); it != guests_.rend(); ++it)
+        if (it->compositor == compositor) ranked.push_back(it->tid);
+    return ranked;
+  }
+
+  // The guest's session over the first `count` of `ranked`: the one there is with those threads
+  // (setThreads), or a new one in its place. False where the service refuses, which leaves the
+  // session there was as it was.
+  bool try_guests(const std::vector<int32_t>& ranked, size_t count) {
+    std::vector<int32_t> take(ranked.begin(), ranked.begin() + static_cast<std::ptrdiff_t>(count));
+    std::sort(take.begin(), take.end());
+    if (guest_session_ && take == guest_tids_) return true;
+    if (guest_session_ && seams_.set_threads) {
+      if (seams_.set_threads(guest_session_, take.data(), take.size()) != 0) return false;
+    } else {
+      const int64_t target = guest_target_ns_ ? guest_target_ns_ : target_ns_ ? target_ns_ : kSecondNs / 60;
+      void* session = seams_.create(manager_, take.data(), take.size(), target);
+      if (!session) return false;
+      if (guest_session_) seams_.close(guest_session_);
+      guest_session_ = session;
+      guest_target_ns_ = target;
+    }
+    guest_tids_ = std::move(take);
+    guest_refused_ = false;
+    if (count < ranked.size())
+      say_("the frame hint: a session of %zu of iOS's %zu threads", count, ranked.size());
+    else
+      say_("the frame hint: a session of iOS's %zu threads", count);
+    return true;
+  }
+
+  // The guest's session over the threads iOS named that still stand (add_guest). Like the
+  // host's it is asked for only when those threads change, whatever came of asking the last
+  // time: the first kMaxSessionThreads of them in rank, and after a refusal the advertised count
+  // if smaller, then halves down to one, for a session there is as for a first. Refused down to
+  // one, the session there was stays.
   void update_guests(int64_t now) {
     guests_changed_ = false;
     guests_at_ = now;
-    std::vector<int32_t> named;  // oldest first
-    for (auto it = guests_.begin(); it != guests_.end();) {
-      char comm[64] = {};
-      if (!seams_.guest_comm(it->tid, comm) || it->comm != comm) {
-        it = guests_.erase(it);
-        continue;
-      }
-      named.push_back(it->tid);
-      ++it;
-    }
-    std::vector<int32_t> want = named;
-    std::sort(want.begin(), want.end());
-    if (want == guest_tids_) return;
-    if (want.empty()) {
+    prune_guests();
+    const std::vector<int32_t> ranked = ranked_guests();
+    std::vector<int32_t> standing = ranked;
+    std::sort(standing.begin(), standing.end());
+    if (standing == guest_asked_) return;
+    guest_asked_ = std::move(standing);
+    if (ranked.empty()) {
       if (guest_session_) seams_.close(guest_session_);
       guest_session_ = nullptr;
       guest_tids_.clear();
       return;
     }
-    if (guest_session_ && seams_.set_threads) {
-      if (seams_.set_threads(guest_session_, want.data(), want.size()) != 0) {
-        if (!guest_refused_) say_("the frame hint: iOS's %zu threads were refused", want.size());
+    size_t n = std::min(ranked.size(), kMaxSessionThreads);
+    const size_t first = n;  // the largest count handed over, for the refusal line
+    const size_t cap = platform_limit();
+    while (!try_guests(ranked, n)) {
+      if (n <= 1) {
+        if (!guest_refused_) say_("the frame hint: iOS's %zu threads were refused", first);
         guest_refused_ = true;
         return;
       }
-      guest_tids_ = want;
-      guest_refused_ = false;
-      say_("the frame hint: a session of iOS's %zu threads", want.size());
-      return;
+      n = cap && cap < n ? cap : (n + 1) / 2;
     }
-    if (guest_session_) {
-      seams_.close(guest_session_);
-      guest_session_ = nullptr;
-      guest_tids_.clear();
-    }
-    const int64_t target = guest_target_ns_ ? guest_target_ns_ : target_ns_ ? target_ns_ : kSecondNs / 60;
-    for (size_t n = named.size(); n > 0; n = n > 1 ? (n + 1) / 2 : 0) {
-      std::vector<int32_t> take(named.end() - static_cast<std::ptrdiff_t>(n), named.end());
-      guest_session_ = seams_.create(manager_, take.data(), take.size(), target);
-      if (!guest_session_) {
-        if (n == 1) break;
-        continue;
-      }
-      std::sort(take.begin(), take.end());
-      guest_tids_ = take;
-      guest_target_ns_ = target;
-      guest_refused_ = false;
-      say_("the frame hint: a session of iOS's %zu threads", take.size());
-      return;
-    }
-    if (!guest_refused_) say_("the frame hint: iOS's %zu threads were refused", named.size());
-    guest_refused_ = true;
   }
 
   // The log's one line for a refused session, for as long as none is taken.
@@ -638,12 +678,14 @@ class FrameHint {
   struct Guest {
     int32_t tid;
     std::string comm;  // as named: another name is another thread
+    bool compositor;   // the thread that gives the compositor's swaps, not an app's main thread
   };
-  std::vector<Guest> guests_;        // iOS's threads that carry the frame, oldest named first
-  bool guests_changed_ = false;      // named since the guest's session was last brought up to date
-  int64_t guests_at_ = -1;           // when it was last brought up to date
-  void* guest_session_ = nullptr;    // the session over them
-  std::vector<int32_t> guest_tids_;  // its threads, sorted
+  std::vector<Guest> guests_;         // iOS's threads that carry the frame, oldest named first
+  bool guests_changed_ = false;       // named since the guest's session was last brought up to date
+  int64_t guests_at_ = -1;            // when it was last brought up to date
+  void* guest_session_ = nullptr;     // the session over them
+  std::vector<int32_t> guest_tids_;   // its threads, sorted
+  std::vector<int32_t> guest_asked_;  // those standing when it was last asked for, sorted
   int64_t guest_target_ns_ = 0;
   bool guest_refused_ = false;
   std::vector<int32_t> all_;   // this process's, as last read

@@ -4027,7 +4027,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           static thread_local bool frame_thread = false;
           if (!frame_thread) {
             frame_thread = true;
-            gpu::frame_thread();
+            gpu::frame_thread(true);
           }
           if (log_on(Log::kMissing)) {
             // The whole state, as non-zero 32-bit words (to learn its layout).
