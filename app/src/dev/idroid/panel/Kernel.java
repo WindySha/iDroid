@@ -33,8 +33,6 @@ final class Kernel {
     private static volatile String activeMacPanelSpec;
     private static volatile File lastMacPanelFile;
     private static Process process;  // the first ikernel process (launchd), if this app process started it
-    private static final String AVC_DECODER = "--avc-decoder";
-    private static final String HEVC_DECODER = "--hevc-decoder";
     private static VideoDecoderLink video;  // owned by this boot, not by an Activity
     private static boolean shuttingDown;  // terminal for this app process, guarded by Kernel.class
     private static volatile int generation;  // one more for each boot, to tell a watcher its boot is gone
@@ -74,7 +72,7 @@ final class Kernel {
         if (DownloadService.running())
             throw new IOException(c.getString(R.string.settings_device_busy));
         if (Installer.busy())
-            throw new IOException(c.getString(R.string.settings_delete_system_installing));
+            throw new IOException(c.getString(Installer.busyMessage()));
         // Safe mode draws on the CPU: a way around a GPU setting that went wrong, not a way
         // to run iOS where the GPU cannot draw for it.
         if (!Gpu.cpuAllowed(c, home(c)) && Gpu.probe(c).cpuRendering())
@@ -86,7 +84,7 @@ final class Kernel {
     private static State boot(Context c, boolean safe) {
         if (!hasFirmware(c)) return State.NO_FIRMWARE;
         if (process != null && process.isAlive()) {
-            if (Device.current(c).ios()) WifiLink.start(c);
+            if (Device.current(c).wifiBridge()) WifiLink.start(c);
             return State.RUNNING;
         }
         gpuRequired = false;
@@ -99,8 +97,8 @@ final class Kernel {
             Device current = Device.current(c);
             if (current == Device.MAC) activeMacPanelSpec = savedMacPanelSpec(c);
             if ((current == Device.PHONE || current == Device.MAC) && video == null)
-                video = VideoDecoderLink.reattach(home(c));
-            if (current.ios()) {
+                video = VideoDecoderLink.reattach(home(c), current == Device.MAC);
+            if (current.wifiBridge()) {
                 final int reattachBoot;
                 synchronized (bootLock) {
                     reattachBoot = ++generation;
@@ -121,7 +119,7 @@ final class Kernel {
         Device device = Device.current(c);
         java.util.List<String> extra = safe ? java.util.Collections.emptyList() : lines(new File(home, "ikernel.args"));
         if (device != Device.PHONE) extra = BootStats.withoutPhonePackageFlags(extra);
-        java.util.List<String> decoders = takeDecoderOptions(extra);
+        java.util.List<String> decoders = takeDecoderOptions(extra, device == Device.MAC);
         String customSerial = serial(c);
         String bootSerial = resolveBootSerial(defaultSerial(c), customSerial, extra);
         SafeModeNotice.forget(c);
@@ -150,9 +148,12 @@ final class Kernel {
         cmd.add(BatteryLink.socketPath(c).getPath());
         cmd.add("--torch-socket");
         cmd.add(TorchLink.socketPath(c).getPath());
-        if (device.ios()) {
+        if (device.wifiBridge()) {
             cmd.add("--wifi-socket");
             cmd.add(WifiLink.socketPath(c).getPath());
+            Keyboard.bootArguments(cmd);
+            MouseState.bootArguments(cmd, Mouse.devices());
+            Gamepad.bootArguments(cmd);
         }
         // Read once so a change during startup takes effect on the next boot.
         File root = new File(home, "root");
@@ -160,24 +161,20 @@ final class Kernel {
         boolean camera = device != Device.PHONE || !safe && panelPrefs.getBoolean(CameraLink.ENABLED, true);
         boolean sileoSetting = !safe && device == Device.PHONE
                 && panelPrefs.getBoolean(SileoBootstrap.ENABLED + device.model, false);
-        PhoneDisplay display = null;
+        PhoneDisplay display = null, lighter = null;
         String macPanelSpec = null;
         if (device == Device.PHONE) {
             android.content.SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE);
             int quality = prefs.getInt(PhoneDisplay.SCALE, 3);
+            int points = prefs.getInt(PhoneDisplay.WIDTH, 390);
             try {
-                display = Device.phoneDisplay(c, prefs.getInt(PhoneDisplay.WIDTH, 390), quality).effective(extra);
+                display = Device.phoneDisplay(c, points, quality).effective(extra);
+                // Drawn on the CPU, every pixel is the processor's to draw and the link's to
+                // carry: the same layout at 2x has 4/9 of 3x's. --phone-display in
+                // ikernel.args still decides either.
+                lighter = Device.phoneDisplay(c, points, 2).effective(extra);
             } catch (IllegalArgumentException e) {
                 return launchFailed(c, boot, "Invalid phone display option", e);
-            }
-            // Use the resolved scale, including Battery Saver and command-line overrides.
-            // A pre-upgrade installation may have an untracked cache at either scale.
-            int scale = display == null ? 3 : display.scale;
-            int previous = prefs.getInt("boot-scale", 0);
-            if (previous != scale) {
-                if (PhoneDisplay.refreshScale(root, previous, scale))
-                    prefs.edit().putInt("boot-scale", scale).commit();
-                else Log.w(TAG, "could not refresh MobileGestalt scale");
             }
         } else if (device == Device.MAC) {
             int[] geom = Device.macPanelGeometry(c);
@@ -199,7 +196,7 @@ final class Kernel {
             prepThread.start();
             Runnable awaitPrep = () -> BootWait.joinUninterruptibly(prepThread);
             try {
-                gpu = Gpu.start(c, home, display, camera, awaitPrep);
+                gpu = Gpu.start(c, home, display, lighter, camera, awaitPrep);
             } finally {
                 awaitPrep.run();
             }
@@ -208,12 +205,7 @@ final class Kernel {
         boolean tweaks = sileo && panelPrefs.getBoolean(SileoBootstrap.TWEAKS_ENABLED + device.model, false);
         if (sileo && !extra.contains("--sileo")) cmd.add("--sileo");
         if (tweaks && !extra.contains("--tweaks")) cmd.add("--tweaks");
-        if (device == Device.PHONE) {
-            if (display != null && !extra.contains("--phone-display")) {
-                cmd.add("--phone-display");
-                cmd.add(display.spec());
-            }
-        } else if (device == Device.MAC) {
+        if (device == Device.MAC) {
             cmd.add("--panel");
             cmd.add(macPanelSpec);
             cmd.add("--touch-rotate");
@@ -231,9 +223,28 @@ final class Kernel {
             return State.FAILED;
         }
         cmd.addAll(gpu);
+        if (device == Device.PHONE) {
+            // The picture drawn on the CPU is the lighter one (Gpu.start gave a host for the
+            // wallpapers the same). Use the resolved scale, including Battery Saver and
+            // command-line overrides. A pre-upgrade installation may have an untracked cache
+            // at either scale.
+            if (cpuDisplay) display = lighter;
+            android.content.SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE);
+            int scale = display == null ? 3 : display.scale;
+            int previous = prefs.getInt("boot-scale", 0);
+            if (previous != scale) {
+                if (PhoneDisplay.refreshScale(root, previous, scale))
+                    prefs.edit().putInt("boot-scale", scale).commit();
+                else Log.w(TAG, "could not refresh MobileGestalt scale");
+            }
+            if (display != null && !extra.contains("--phone-display")) {
+                cmd.add("--phone-display");
+                cmd.add(display.spec());
+            }
+        }
         if (cpuDisplay) {
-            // Drawn on the CPU there are no GPU options, --refresh included: Settings' refresh
-            // rate is passed here, so that it holds for either way of drawing.
+            // Drawn on the CPU there are no GPU options, --refresh included: at most ikernel's
+            // default 60, whatever the screen allows, or Settings' refresh rate where lower.
             int limited = Gpu.limitedRate(c);
             if (limited > 0) {
                 cmd.add("--refresh");
@@ -259,13 +270,13 @@ final class Kernel {
         int beforeExtra = cmd.size();
         cmd.addAll(extra);
         boolean requestsGpu = BootStats.requestsGpu(cmd);
+        if (device.ios()) Locales.reduceTransparency(c, root, cpuDisplay);
         if (program.isEmpty()) cmd.add("/sbin/launchd"); else cmd.addAll(program);
         File ended = new File(home, "ikernel.reboot");
         ended.delete();  // what an earlier system said as it ended
         final int thisBoot = generation;
-        if (device == Device.MAC) decoders.remove("--hevc-decoder");
         if (device == Device.PHONE || device == Device.MAC) {
-            video = VideoDecoderLink.forBoot(home, !decoders.isEmpty());
+            video = VideoDecoderLink.forBoot(home, decoders, device == Device.MAC);
             if (video != null) cmd.addAll(beforeExtra, decoders);
         }
         try {
@@ -287,7 +298,7 @@ final class Kernel {
             Log.i(TAG, "booted: " + ikernel);
             BatteryLink.poke();
             TorchLink.poke();
-            if (device.ios()) {
+            if (device.wifiBridge()) {
                 WifiLink.start(c);
                 WifiLink.poke();
             }
@@ -301,11 +312,12 @@ final class Kernel {
 
     // Extract these value-less flags before parsing serial, panel and GPU options.
     // A value or an argument to a guest executable is not a request to start a listener.
-    private static java.util.List<String> takeDecoderOptions(java.util.List<String> args) {
+    private static java.util.List<String> takeDecoderOptions(java.util.List<String> args, boolean mac) {
         java.util.List<String> requested = new java.util.ArrayList<>();
         for (int i = 0; i < args.size() && args.get(i).startsWith("-"); ) {
-            if (AVC_DECODER.equals(args.get(i)) || HEVC_DECODER.equals(args.get(i))) {
-                requested.add(args.remove(i));
+            if (BootStats.decoderFlag(args.get(i))) {
+                String flag = args.remove(i);
+                if (mac || "--avc-decoder".equals(flag) || "--hevc-decoder".equals(flag)) requested.add(flag);
             } else i += BootStats.optionWidth(args.get(i));
         }
         return requested;
@@ -490,13 +502,16 @@ final class Kernel {
         File home = d.home(c), trash = trash(c);
         trash.mkdirs();
         boolean moved = true;
-        for (String name : new String[] {"root", "root.new", "firmware", "pending-shares"}) {
+        for (String name : new String[] {"root", "root.new", "firmware", "pending-shares", "mac-apps.new"}) {
+            if (d != Device.MAC && name.equals("mac-apps.new")) continue;
             File f = new File(home, name);
             if (!f.exists()) continue;
             File to = new File(trash, d.model + "-" + name + "-" + System.nanoTime());
             if (!f.renameTo(to)) {
                 Log.w(TAG, "cannot move " + f + " aside");
                 moved = false;
+            } else if (d == Device.MAC && name.equals("root")) {
+                IosFiles.rootsChanged(c);
             }
         }
         return moved;

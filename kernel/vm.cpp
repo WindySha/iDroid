@@ -21,6 +21,7 @@
 #include "identity.h"
 #include "lock.h"
 #include "log.h"
+#include "maps_reader.h"
 #include "memobj.h"
 #include "shm.h"
 
@@ -357,7 +358,7 @@ void release(uint64_t addr, uint64_t len) {
   mmap(reinterpret_cast<void*>(addr), len, PROT_NONE,
        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
   mark(addr, len, false);
-  memobj::bump_maps_gen();
+  memobj::bump_maps_gen(addr, addr + len);
 }
 
 bool is_heap_tag(uint32_t tag) {
@@ -410,7 +411,7 @@ int map_anon(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, in
     return 3;
   }
   mark(addr, len, true);
-  memobj::bump_maps_gen();
+  memobj::bump_maps_gen(addr, addr + len);
   *addr_io = addr;
   ILOG(kVm, "vm_map anon %#llx+%#llx flags %#x prot %d", (unsigned long long)addr,
        (unsigned long long)len, flags, prot);
@@ -555,57 +556,26 @@ ShareSource classify_share_source(uint64_t addr, uint64_t len) {
   uint64_t covered = addr;
   bool all_private_anon = true;
   bool already_shared = false;
-  bool done = false;
-  char chunk[4096];
-  char line[1024];
-  size_t ll = 0;
-  auto parse_line = [&]() {
-    line[ll] = '\0';
-    ll = 0;
-    unsigned long long lo = 0, hi = 0;
-    char perms[8] = {};
-    int pos = 0;
-    if (sscanf(line, "%llx-%llx %7s %*x %*s %*s%n", &lo, &hi, perms, &pos) < 3) return;
-    if (hi <= covered) return;
+  auto check_vma = [&](uint64_t lo, uint64_t hi, uint64_t, int prot, bool shared, const char* p) -> bool {
+    if (hi <= covered) return true;
     if (lo > covered) {
       all_private_anon = false;
-      done = true;
-      return;
+      return false;
     }
-    if (lo <= addr && end <= hi && perms[3] == 's' && perms[0] == 'r') {
+    if (lo <= addr && end <= hi && shared && (prot & PROT_READ)) {
       already_shared = true;
-      done = true;
-      return;
+      return false;
     }
-    const char* p = line + pos;
     while (*p == ' ' || *p == '\t') ++p;
     const bool anon = (*p == '\0' || *p == '[');
-    if (perms[3] != 'p' || perms[0] != 'r' || !anon) {
+    if (shared || !(prot & PROT_READ) || !anon) {
       all_private_anon = false;
-      done = true;
-      return;
+      return false;
     }
     covered = hi < end ? hi : end;
-    if (covered >= end) done = true;
+    return covered < end;
   };
-  for (;;) {
-    ssize_t got = read(fd, chunk, sizeof chunk);
-    if (got < 0) {
-      if (errno == EINTR) continue;
-      all_private_anon = false;
-      break;
-    }
-    if (got == 0) break;
-    for (ssize_t i = 0; i < got && !done; ++i) {
-      if (chunk[i] != '\n') {
-        if (ll < sizeof line - 1) line[ll++] = chunk[i];
-        continue;
-      }
-      parse_line();
-    }
-    if (done) break;
-  }
-  if (!done && ll > 0) parse_line();
+  memobj::scan_maps_fd(fd, addr, check_vma);
   close(fd);
   if (already_shared) return ShareSource::kAlreadyShared;
   return (all_private_anon && covered >= end) ? ShareSource::kPrivateAnon : ShareSource::kOther;
@@ -716,7 +686,7 @@ bool share_at(uint64_t src, uint64_t len, uint64_t dst) {
 
 bool write_held(uint64_t addr) {
   if (addr < g_held_lo.load() || addr >= g_held_hi.load()) return false;
-  while (g_holding.load() == 1) shm::wait(&g_holding, 1, 100 * 1000000ll);
+  while (g_holding.load() == 1) shm::wait_raw(&g_holding, 1, 100 * 1000000ll);
   // One taken while the range was held; a fault there long after it is another matter.
   return monotonic_ns() - g_released_ns.load() < 2 * 1000000000ll;
 }
@@ -902,5 +872,9 @@ void before_fork() { g_lock.lock(); }
 void after_fork() { g_lock.unlock(); }
 
 void reset_reclaim_lock_after_fork() { new (&g_reclaim_lock) Lock(); }
+
+void share_before_fork() { g_share_lock.lock(); }
+
+void share_after_fork() { g_share_lock.unlock(); }
 
 }  // namespace idroid::vm

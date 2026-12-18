@@ -30,11 +30,11 @@
 // on a OnePlus CPH2651) but accept the advertised count (5). After a refusal, try that count if
 // smaller, then halve down to one. Prefer the thread reporting the frame, then the window and
 // core translation/display threads (`reims-vgpu.wind`, `m2v-submit`, `m2v-complete`,
-// `gpu-service`, `display-link`), then frame-critical vGPU control/queue/lane/helper/surface
+// `gpu-service`, `display-link`), then frame-critical vGPU, display-reader, and GPU driver event
 // threads (`rvg-control`, `rvg-refresh`, `rvg-ring0-*`, `rvg-queue-*`, `rvg-lane-*`,
-// `rvg-helper`, `rvg-surfaces-*`),
-// then the host's own threads, then the library's background workers (its shader compile pool and
-// age timers): under a cap of five neither early-TID vGPU threads nor workers displace core frame
+// `rvg-helper`, `rvg-surfaces-*`, `ImageReader-*`, `mali-event-hand`), then the host's own
+// threads, then the library's background workers (its shader compile pool and age timers): under
+// a cap of five or six neither early-TID vGPU/driver threads nor workers displace core frame
 // threads.
 //
 // iOS's own threads carry the frame too, and on a phone's slower cores they are most of its time:
@@ -66,7 +66,8 @@
 // preferred order is tried truncated, and a refusal still falls back as below.
 //
 // Guest processes come and go with their threads. Scan at most once every two seconds and
-// retry only when the full set changes, including after a refusal. API 34 can update a live
+// retry on a changed roster or a new reporter outside the accepted set. A refused handoff
+// keeps the old session without retrying that reporter each scan. API 34 can update a live
 // session with setThreads. API 33 needs a new session.
 //
 // Some phones' power HALs have no hint sessions at all. Their service reports a preferred
@@ -107,7 +108,7 @@ class FrameHint {
 
  public:
   // What a thread is, for the fallback ranking: the window that draws the frame, a core
-  // translation/display thread, a frame-critical vGPU control/queue/lane/surface thread, the
+  // translation/display thread, a frame-critical vGPU/display-reader/driver-event thread, the
   // host's other threads, and the library's background workers.
   enum class ThreadKind { kWindow, kFrame, kVgpu, kHost, kLibrary };
 
@@ -138,7 +139,8 @@ class FrameHint {
     if (strncmp(comm, "rvg-control", 11) == 0 || strncmp(comm, "rvg-refresh", 11) == 0 ||
         strncmp(comm, "rvg-ring0-", 10) == 0 || matches_worker("rvg-queue", 9) ||
         matches_worker("rvg-lane", 8) || matches_worker("rvg-helper", 10) ||
-        strncmp(comm, "rvg-surfaces-", 13) == 0)
+        strncmp(comm, "rvg-surfaces-", 13) == 0 || strncmp(comm, "ImageReader-", 12) == 0 ||
+        strncmp(comm, "mali-event-hand", 15) == 0)
       return ThreadKind::kVgpu;
     if (strncmp(comm, "reims-vgpu", 10) == 0 || strncmp(comm, "rvg-", 4) == 0)
       return ThreadKind::kLibrary;
@@ -319,8 +321,10 @@ class FrameHint {
 
   // What `tid` is, from one comm read: `reims-vgpu.wind` draws the window; the translator's
   // submit and completion threads and this host's service and display threads carry the frame;
-  // `reims-vgpu.graphics-*` control, refresh, ring0, queue, lane, and surface threads (shortened
-  // on Linux to `rvg-*` inside `thread_times.rs`) form their own tier below core frame threads so
+  // `reims-vgpu.graphics-*` control, refresh, ring0, queue, lane, helper, and surface threads
+  // (shortened on Linux to `rvg-*` inside `thread_times.rs`), the `AImageReader` output listener
+  // (`ImageReader-*`), and the Mali CSF event handler (`mali-event-hand`, spawned internally by
+  // `libGLES_mali.so` during `vkCreateDevice`) form their own tier below core frame threads so
   // early TIDs cannot evict them on capped devices; the rest of the library's `rvg-*` /
   // `reims-vgpu*` threads are background workers.
   static ThreadKind thread_kind(int32_t tid) {
@@ -413,9 +417,9 @@ class FrameHint {
 
   // Rank eligible threads (excluding kLibrary) using the already-captured classification: the
   // thread reporting the frame, the window thread that draws it, the core translation/display
-  // threads, the frame-critical vGPU threads, then the host's other threads. Within each group
-  // keep current members ahead of new arrivals, so a new thread of a tier can replace a lower
-  // tier without displacing a peer.
+  // threads, the frame-critical vGPU, display-reader, and driver-event threads, then the host's
+  // other threads. Within each group keep current members ahead of new arrivals, so a new thread
+  // of a tier can replace a lower tier without displacing a peer.
   std::vector<int32_t> preferred(const std::vector<ClassifiedThread>& classified) const {
     std::vector<int32_t> held_window, fresh_window, held_frame, fresh_frame, held_vgpu,
         fresh_vgpu, held_host, fresh_host;
@@ -477,7 +481,20 @@ class FrameHint {
 
   void update_threads(int64_t now, std::vector<int32_t> all, const Thread* snapshot) {
     threads_at_ = now;
-    if (all.empty() || all == all_) return;
+    if (all.empty()) return;
+    const int32_t self = seams_.self();
+    const bool new_reporter = self != reporter_;
+    reporter_ = self;
+    if (all == all_) {
+      if (!session_ || !new_reporter || !seams_.set_threads ||
+          std::binary_search(tids_.begin(), tids_.end(), self) ||
+          !std::binary_search(all.begin(), all.end(), self)) return;
+      // A different connection can report frames without changing the roster.
+      // Retain the accepted size and old session if the hint service refuses.
+      auto classified = classify_eligible(all, snapshot);
+      if (tids_.size() <= classified.size()) try_threads(preferred(classified), tids_.size());
+      return;
+    }
     all_ = std::move(all);
     std::vector<ClassifiedThread> classified = classify_eligible(all_, snapshot);
     if (classified.empty()) return;
@@ -692,6 +709,7 @@ class FrameHint {
   int64_t guest_target_ns_ = 0;
   bool guest_refused_ = false;
   std::vector<int32_t> all_;   // this process's, as last read
+  int32_t reporter_ = 0;  // last reporter observed at the normal scan interval
   std::vector<Thread> pending_;
   int64_t pending_at_ = -1;
   int64_t threads_at_ = -1;     // when they were last read
