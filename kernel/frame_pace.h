@@ -67,7 +67,7 @@ class FramePace {
   // reads the same refresh a little earlier or later, names no other.
   uint64_t not_before(uint64_t asked_ns, uint64_t given_ns, uint64_t period_ns) {
     if (!period_ns) return 0;
-    const uint32_t cap = most(period_ns);
+    const uint32_t cap = limited(period_ns);
     if (later_ > cap) later_ = cap;
     const bool paused = !given_ns_ || given_ns >= given_ns_ + kPauseRefreshes * period_ns;
     given_ns_ = given_ns;
@@ -90,12 +90,16 @@ class FramePace {
     const uint32_t needs = refreshes_after(due, sent_ns, period_ns);
     const uint32_t nearly = refreshes_after(due, sent_ns + period_ns / 8, period_ns);
     for (uint32_t d = 1; d <= nearly && d <= kDeepest; ++d) needed_ns_[d] = sent_ns;
-    const uint32_t cap = most(period_ns);
+    const uint32_t cap = limited(period_ns);
     if (needs > later_) later_ = needs < cap ? needs : cap;
   }
 
   // How many refreshes after the one a swap asks for its picture is kept for.
   uint32_t later() const { return later_; }
+
+  // At most `refreshes` later than asked, whatever most() allows (`--frame-pace-max`): each
+  // refresh kept is a refresh of lag between a touch and the picture that answers it.
+  void limit(uint32_t refreshes) { limit_ = refreshes; }
 
  private:
   // How many refreshes after the one `due` is for a picture sent at `at` can be shown.
@@ -105,7 +109,13 @@ class FramePace {
     return n > kDeepest + 1 ? kDeepest + 1 : static_cast<uint32_t>(n);
   }
 
+  uint32_t limited(uint64_t period_ns) const {
+    const uint32_t m = most(period_ns);
+    return m < limit_ ? m : limit_;
+  }
+
   uint32_t later_ = 0;
+  uint32_t limit_ = kDeepest;
   uint64_t given_ns_ = 0;                    // the last swap's
   uint64_t needed_ns_[kDeepest + 1] = {};    // [d]: when a picture last needed d refreshes, or nearly
 };
