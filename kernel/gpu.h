@@ -13,6 +13,7 @@
 //    features, device info, context and completion wait, and nothing the device would carry out.
 #pragma once
 #include <cstdint>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -33,8 +34,10 @@ bool use_record(const char* host_path);
 bool use_host(const char* socket_path);
 // Whether there is a device: the registry has the accelerator only then.
 bool present();
-// Whether the device is a host's (--gpu): its display may then show the swaps itself.
-bool hosted();
+// A recorded accelerator can be enumerated but cannot execute Metal blits.
+bool has_host();
+// The immutable boot-time liveness descriptor, inherited by guest forks.
+bool is_host_pidfd(int fd);
 // --gpu-only NAME (repeatable): only these programs may see an accelerator.
 void allow_only(const char* program);
 bool restricted();
@@ -52,7 +55,8 @@ int32_t open(uint32_t type);
 void close(uint32_t type);
 // Forgets this process's context (exec: the address space is gone).
 void reset();
-// Keep clientless socket ownership stable across the host fork, including calls in flight.
+// Keep clientless sockets and the surface RAM descriptor stable across
+// the host fork. Acquire after the IOSurface local lock.
 void before_fork();
 void after_fork(bool child);
 // In a fork's child: the parent's client and context are not its own.
@@ -61,8 +65,8 @@ void reset_after_fork();
 // A user-client method on a connection of `type`. struct_out_max is the size the caller
 // gave for its struct output. Returns an IOReturn; out keeps the count asked for,
 // struct_out is resized to the bytes produced.
-int32_t method(uint32_t type, uint32_t selector, const std::vector<uint64_t>& in,
-               const std::string& struct_in, uint64_t struct_out_max, std::vector<uint64_t>& out,
+int32_t method(uint32_t type, uint32_t selector, std::span<const uint64_t> in,
+               const std::string& struct_in, uint64_t struct_out_max, std::span<uint64_t> out,
                std::vector<uint8_t>& struct_out);
 
 // ---- shared events across processes (with a host) ------------------------------------------------
@@ -78,8 +82,8 @@ inline constexpr uint64_t kEventPortTag = 1ull << 63;
 // A new port's name, 0 where the device makes none.
 uint64_t event_port_open();
 // A call on the port `name`. Returns an IOReturn; out keeps the count asked for.
-int32_t event_method(uint64_t name, uint32_t selector, const std::vector<uint64_t>& in,
-                     std::vector<uint64_t>& out);
+int32_t event_method(uint64_t name, uint32_t selector, std::span<const uint64_t> in,
+                     std::span<uint64_t> out);
 // The port's last send right is gone. Called with the IPC tables locked: the host hears of
 // it at this or another process's next call.
 void event_port_gone(uint64_t name);
