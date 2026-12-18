@@ -214,6 +214,21 @@ int main() {
     check(pace.not_before(asks + k30, 5100 * kMs, k30) == asks + k30 - k30 / 4, "none at 30 Hz");
   }
 
+  // --frame-pace-max: a late picture raises the pace no further than the limit, and a limit of
+  // none shows each picture as soon as it can be.
+  {
+    FramePace pace;
+    pace.limit(1);
+    pace.not_before(5000 * kMs, 4990 * kMs, k120);
+    pace.sent(5000 * kMs, 5030 * kMs, kLead, k120);
+    check(pace.later() == 1, "a limit of one keeps a very late picture's pace to one at 120 Hz");
+    pace.limit(0);
+    const uint64_t asks = 5100 * kMs;
+    check(pace.not_before(asks, 5031 * kMs, k120) == asks - k120 / 4, "a limit of none cuts a pace already learnt");
+    pace.sent(asks, asks, kLead, k120);
+    check(pace.later() == 0, "and a late picture raises none");
+  }
+
   printf("%s\n", failures ? "FAILED" : "done");
   return failures ? 1 : 0;
 }
