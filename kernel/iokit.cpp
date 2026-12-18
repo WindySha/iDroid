@@ -63,6 +63,14 @@ uint32_t g_panel_height = 0;
 uint32_t g_panel_ppi = 0;
 int g_touch_rotate = 0;
 int g_glass_lead_us = -1;
+int g_glass_lead_extra_us = 0;
+
+// The lead the display's frame info goes by: --glass-lead's, else the measured one, and
+// --glass-lead +US's more.
+static uint64_t glass_lead_ns(uint64_t measured_ns) {
+  if (g_glass_lead_us >= 0) return static_cast<uint64_t>(g_glass_lead_us) * 1000;
+  return measured_ns + static_cast<uint64_t>(g_glass_lead_extra_us) * 1000;
+}
 bool g_frame_pace = true;
 uint32_t g_frame_pace_max = 7;  // FramePace::kDeepest: no limit of its own
 
@@ -1761,7 +1769,7 @@ uint64_t frame_info_asked_glass(uint64_t requested, uint64_t period_ns, uint64_t
   FrameInfo& f = g_frame_info;
   std::lock_guard<std::mutex> hold(f.lock);
   if (!f.on || !requested || !period_ns || !f.lead_ns || !f.glass_ns) return 0;
-  const uint64_t lead = g_glass_lead_us >= 0 ? static_cast<uint64_t>(g_glass_lead_us) * 1000 : f.lead_ns;
+  const uint64_t lead = glass_lead_ns(f.lead_ns);
   uint64_t asked = ns_of_mach_time(requested) + lead;
   const uint64_t now_ns = frames_now_ns();
   if (now_ns < f.glass_ns + 500000000ull && asked + period_ns / 2 > f.glass_ns) {
@@ -1794,7 +1802,7 @@ void frame_info_tell(uint32_t swap, uint64_t glass_ns, uint64_t lead_ns) {
       const uint64_t moved = median > f.lead_ns ? median - f.lead_ns : f.lead_ns - median;
       if (f.lead_count <= FrameInfo::kLeads || moved > 1000000000ull / hz / 16) f.lead_ns = median;
     }
-    const uint64_t lead = g_glass_lead_us >= 0 ? static_cast<uint64_t>(g_glass_lead_us) * 1000 : f.lead_ns;
+    const uint64_t lead = glass_lead_ns(f.lead_ns);
     when = mach_time_of(glass_ns > lead ? glass_ns - lead : glass_ns);
     // QuartzCore drops a time yet to come.
     if (when > now) when = now;
@@ -1816,7 +1824,7 @@ void frame_info_tell(uint32_t swap, uint64_t glass_ns, uint64_t lead_ns) {
   if (log_on(Log::kFrames))
     logf("frame info: swap %u on the glass %lld us ago (lead %llu us, measured %llu), asked for %lld us after",
          swap, (long long)(now - when) * 1000000 / (long long)commpage::kFrequency,
-         (unsigned long long)(!glass_ns ? 0 : g_glass_lead_us >= 0 ? g_glass_lead_us : f.lead_ns / 1000),
+         (unsigned long long)(!glass_ns ? 0 : glass_lead_ns(f.lead_ns) / 1000),
          (unsigned long long)lead_ns / 1000,
          requested ? ((long long)requested - (long long)when) * 1000000 / (long long)commpage::kFrequency : 0);
   data_queue_put(f.queue, kFrameInfoQueueSize, f.notify_port, words, n * 8);
