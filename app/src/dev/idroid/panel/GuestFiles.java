@@ -14,6 +14,8 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.Arrays;
 import java.util.Enumeration;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
@@ -26,6 +28,20 @@ import java.util.zip.ZipFile;
  */
 final class GuestFiles {
     private static final String TAG = "iDroid";
+    private static final long APP_CRYPTEX_BOOT_WAIT_MS = 8_000L;
+    private static final long APP_CRYPTEX_BG_DEADLINE_NS = 120_000_000_000L;
+    private static final Object BACKFILL_LOCK = new Object();
+    private static final Map<String, BackfillTask> activeBackfills = new HashMap<>();
+
+    private static final class BackfillTask {
+        final FirmwareDownload download;
+        final Thread thread;
+
+        BackfillTask(FirmwareDownload download, Thread thread) {
+            this.download = download;
+            this.thread = thread;
+        }
+    }
 
     private GuestFiles() { }
 
@@ -72,47 +88,103 @@ final class GuestFiles {
     }
 
     /**
+     * Cancels any in-flight App cryptex backfill targeting {@code root} and waits briefly for it
+     * to exit so callers about to delete or replace {@code root} do not race with it.
+     */
+    static void cancelAppCryptexBackfill(File root) {
+        String key = rootKey(root);
+        BackfillTask task;
+        synchronized (BACKFILL_LOCK) {
+            task = activeBackfills.get(key);
+        }
+        if (task == null) return;
+        task.download.stop();
+        task.thread.interrupt();
+        try {
+            task.thread.join(2_000L);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private static String rootKey(File root) {
+        try {
+            return root.getCanonicalPath();
+        } catch (IOException e) {
+            return root.getAbsolutePath();
+        }
+    }
+
+    /**
      * Roots installed before the App cryptex (141-08824-252.dmg) was unpacked lack
      * private/preboot/Cryptexes/App, leaving System/Cryptexes/App dangling. Without it,
      * launchd spawns xpcproxy for AuthenticationServicesAgent (which exits 78) and holds
      * clients such as TikTok's ASAuthorizationController waiting forever, and Safari's
      * Settings pane is empty. Fetch and unpack the small App cryptex once when missing;
-     * offline boots skip it cleanly and fwprep job prunes the dangling daemons until it is
-     * present.
+     * offline/metered boots skip downloading cleanly and fwprep job prunes the dangling
+     * daemons until it is present.
+     *
+     * Temporary files live inside {@code root/private/preboot/Cryptexes/.app-backfill} so
+     * {@link Kernel#deleteSystem} and {@link FirmwareInstall} remove them together with
+     * {@code root}. Downloads resume via {@code .part} and continue in the background after
+     * a short boot wait so slow connections complete once instead of restarting on every boot.
      */
     private static void appCryptex(Context c, File root, Device device) {
         String member = device.appCryptex();
         if (member == null) return;
         File appRoot = new File(root, "private/preboot/Cryptexes/App");
-        if (new File(appRoot, "usr/libexec/AuthenticationServicesAgent").isFile()) return;
+        File cryptexesDir = appRoot.getParentFile();
+        File backfillDir = new File(cryptexesDir, ".app-backfill");
+        File staging = new File(cryptexesDir, "App.new");
+        File old = new File(cryptexesDir, "App.old");
+        if (new File(appRoot, "usr/libexec/AuthenticationServicesAgent").isFile()) {
+            cancelAppCryptexBackfill(root);
+            FirmwareInstall.deleteTree(backfillDir);
+            FirmwareInstall.deleteTree(staging);
+            FirmwareInstall.deleteTree(old);
+            return;
+        }
+        // Recover interrupted extraction leftovers before any early returns.
+        FirmwareInstall.deleteTree(staging);
+        FirmwareInstall.deleteTree(old);
+        File stagedDmg = new File(backfillDir, member);
+        File stagedInflated = new File(stagedDmg.getPath() + ".inflated");
+        String key = rootKey(root);
+        boolean active;
+        synchronized (BACKFILL_LOCK) {
+            active = activeBackfills.containsKey(key);
+        }
+        if (!active) stagedInflated.delete();
+
         File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
         if (!fwprep.exists()) return;
         File home = root.getParentFile();
         File existing = FirmwareDownload.file(c, member);
-        File dmg = existing.isFile() ? existing : new File(home, "app-cryptex.dmg");
-        boolean downloaded = false;
-        if (!existing.isFile()) {
-            if (!hasInternet(c)) return;
+        if (existing.isFile()) cancelAppCryptexBackfill(root);
+        File dmg = existing.isFile() ? existing : (stagedDmg.isFile() ? stagedDmg : null);
+        if (dmg == null) {
+            if (!hasUnmeteredInternet(c)) return;
             if (!new File(home, "setup-ignore-space").exists() && Setup.freeStorage(c) < (64L << 20)) {
                 Log.w(TAG, "not enough free storage to install App cryptex");
                 return;
             }
+            BackfillTask task = startAppCryptexBackfill(key, root, cryptexesDir, backfillDir, device, member, stagedDmg);
             try {
-                long deadline = System.nanoTime() + 20_000_000_000L;
-                FirmwareDownload.fetchMember(device, member, dmg, 5000, 10000, deadline);
-                downloaded = true;
-            } catch (IOException e) {
-                Log.w(TAG, "cannot fetch App cryptex " + member, e);
-                dmg.delete();
+                task.thread.join(APP_CRYPTEX_BOOT_WAIT_MS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
                 return;
             }
+            if (task.thread.isAlive()) {
+                Log.i(TAG, "App cryptex download continuing in background for next boot");
+                return;
+            }
+            if (!stagedDmg.isFile()) return;
+            dmg = stagedDmg;
         }
-        File staging = new File(appRoot.getParentFile(), "App.new");
-        File old = new File(appRoot.getParentFile(), "App.old");
+        boolean fromBackfill = dmg.equals(stagedDmg);
         try {
-            FirmwareInstall.deleteTree(staging);
-            FirmwareInstall.deleteTree(old);
-            appRoot.getParentFile().mkdirs();
+            cryptexesDir.mkdirs();
             Process p = new ProcessBuilder(fwprep.getPath(), "extract", dmg.getPath(), staging.getPath())
                     .redirectErrorStream(true)
                     .redirectOutput(new File(home, "fwprep-cryptex.log"))
@@ -125,6 +197,7 @@ final class GuestFiles {
             }
             if (p.exitValue() != 0 || !new File(staging, "usr/libexec/AuthenticationServicesAgent").isFile()) {
                 Log.w(TAG, "App cryptex extraction failed (files/fwprep-cryptex.log)");
+                if (fromBackfill) stagedDmg.delete();
                 return;
             }
             if (appRoot.exists() && !appRoot.renameTo(old)) {
@@ -138,6 +211,7 @@ final class GuestFiles {
                 if (old.exists()) old.renameTo(appRoot);
                 return;
             }
+            FirmwareInstall.deleteTree(backfillDir);
             Log.i(TAG, "installed App cryptex into " + appRoot);
         } catch (IOException e) {
             Log.w(TAG, "cannot unpack App cryptex", e);
@@ -146,17 +220,52 @@ final class GuestFiles {
         } finally {
             FirmwareInstall.deleteTree(staging);
             FirmwareInstall.deleteTree(old);
-            if (downloaded) dmg.delete();
         }
     }
 
-    private static boolean hasInternet(Context c) {
+    private static BackfillTask startAppCryptexBackfill(String key, File root, File cryptexesDir,
+                                                        File backfillDir, Device device,
+                                                        String member, File stagedDmg) {
+        synchronized (BACKFILL_LOCK) {
+            BackfillTask current = activeBackfills.get(key);
+            if (current != null && current.thread.isAlive()) return current;
+            long deadline = System.nanoTime() + APP_CRYPTEX_BG_DEADLINE_NS;
+            if (deadline == 0) deadline = 1L;
+            FirmwareDownload download = FirmwareDownload.forMember(device, 5000, 10000, deadline);
+            Thread worker = new Thread(() -> {
+                try {
+                    if (download.isStopped() || !root.isDirectory()) return;
+                    if (!cryptexesDir.isDirectory() && !cryptexesDir.mkdirs()) return;
+                    if (!backfillDir.isDirectory() && !backfillDir.mkdir()) return;
+                    download.fetchMemberResumable(member, stagedDmg);
+                } catch (IOException e) {
+                    if (!download.isStopped() || download.isTimedOut())
+                        Log.w(TAG, "cannot fetch App cryptex " + member, e);
+                } finally {
+                    synchronized (BACKFILL_LOCK) {
+                        BackfillTask registered = activeBackfills.get(key);
+                        if (registered != null && registered.thread == Thread.currentThread())
+                            activeBackfills.remove(key);
+                    }
+                }
+            }, "idroid-app-cryptex");
+            worker.setDaemon(true);
+            BackfillTask task = new BackfillTask(download, worker);
+            activeBackfills.put(key, task);
+            worker.start();
+            return task;
+        }
+    }
+
+    private static boolean hasUnmeteredInternet(Context c) {
         try {
             android.net.ConnectivityManager cm = c.getSystemService(android.net.ConnectivityManager.class);
             if (cm == null) return true;
             android.net.Network network = cm.getActiveNetwork();
             android.net.NetworkCapabilities caps = cm.getNetworkCapabilities(network);
-            return caps != null && caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET);
+            return caps != null
+                    && caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    && !cm.isActiveNetworkMetered();
         } catch (RuntimeException e) {
             return true;
         }

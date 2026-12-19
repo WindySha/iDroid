@@ -75,6 +75,7 @@ final class FirmwareDownload {
     private final int readTimeoutMs;
     private final long deadlineNanos;  // 0 when unbounded
     private volatile boolean stopped;
+    private volatile boolean timedOut;
     private final Set<HttpURLConnection> connections = Collections.synchronizedSet(new HashSet<>());
     private String etag;
 
@@ -385,63 +386,136 @@ final class FirmwareDownload {
         return plan;
     }
 
+    static FirmwareDownload forMember(Device device, int connectTimeoutMs, int readTimeoutMs, long deadlineNanos) {
+        return new FirmwareDownload(device, connectTimeoutMs, readTimeoutMs, deadlineNanos);
+    }
+
+    boolean isStopped() {
+        return stopped;
+    }
+
+    boolean isTimedOut() {
+        return timedOut;
+    }
+
     /**
-     * Fetches and CRC-verifies one IPSW member directly into {@code dest} without touching
-     * {@link #status} or {@code files/firmware/}. Used at boot to backfill small missing
-     * members such as the App cryptex on pre-existing roots.
+     * Fetches and CRC-verifies one IPSW member into {@code dest} without touching
+     * {@link #status} or {@code files/firmware/}. Compressed bytes are saved to
+     * {@code dest + ".part"} so slow or interrupted transfers resume across attempts via HTTP
+     * Range instead of restarting from byte 0. When {@code deadlineNanos != 0}, a watchdog
+     * cancels active connections at expiry so blocking connects, metadata reads, and payload
+     * reads are all bounded by the overall deadline.
      */
-    static void fetchMember(Device device, String memberName, File dest,
-                            int connectTimeoutMs, int readTimeoutMs, long deadlineNanos) throws IOException {
-        FirmwareDownload d = new FirmwareDownload(device, connectTimeoutMs, readTimeoutMs, deadlineNanos);
-        Member m = d.plan(memberName).get(0);
-        if (m.method == 8 && m.size > (256L << 20))
-            throw new Failed("deflated member of " + m.size + " bytes", false);
-        File tmp = new File(dest.getPath() + ".part");
-        tmp.delete();
-        HttpURLConnection c = d.open(m.data, m.data + m.compressedSize - 1);
-        try (InputStream raw = c.getInputStream()) {
-            long crc;
-            if (m.method == 8) {
-                InputStream bounded = new InputStream() {
-                    long left = m.compressedSize;
-                    @Override public int read() throws IOException {
-                        byte[] b = new byte[1];
-                        int n = read(b, 0, 1);
-                        return n < 0 ? -1 : (b[0] & 0xff);
-                    }
-                    @Override public int read(byte[] b, int off, int len) throws IOException {
-                        d.checkDeadline();
-                        if (left <= 0) return -1;
-                        int n = raw.read(b, off, (int) Math.min(len, left));
-                        if (n > 0) left -= n;
-                        return n;
-                    }
-                };
-                crc = d.inflateStreamToFile(bounded, tmp, m.size);
-            } else {
-                CRC32 sum = new CRC32();
-                byte[] buf = new byte[65536];
-                long total = 0;
-                try (OutputStream out = new FileOutputStream(tmp)) {
-                    for (int n; total < m.size && (n = raw.read(buf, 0, (int) Math.min(buf.length, m.size - total))) > 0; ) {
-                        d.checkDeadline();
-                        sum.update(buf, 0, n);
-                        out.write(buf, 0, n);
-                        total += n;
+    void fetchMemberResumable(String memberName, File dest) throws IOException {
+        final Object watchLock = new Object();
+        final boolean[] watchDone = {false};
+        Thread watchdog = null;
+        if (deadlineNanos != 0) {
+            watchdog = new Thread(() -> {
+                boolean expired = false;
+                synchronized (watchLock) {
+                    while (!watchDone[0]) {
+                        long remainingNanos = deadlineNanos - System.nanoTime();
+                        if (remainingNanos <= 0) {
+                            expired = true;
+                            break;
+                        }
+                        long ms = remainingNanos / 1_000_000L;
+                        int ns = (int) (remainingNanos % 1_000_000L);
+                        try {
+                            watchLock.wait(ms, ns);
+                        } catch (InterruptedException e) {
+                            return;
+                        }
                     }
                 }
-                if (total != m.size) throw new IOException(m.name + ": connection ended early");
-                crc = sum.getValue();
+                if (expired) {
+                    timedOut = true;
+                    stop();
+                }
+            }, "idroid-member-deadline");
+            watchdog.setDaemon(true);
+            watchdog.start();
+        }
+        File part = new File(dest.getPath() + ".part");
+        File inflated = new File(dest.getPath() + ".inflated");
+        try {
+            checkDeadline();
+            if (stopped) throw new Stopped();
+            Member m = plan(memberName).get(0);
+            if (m.method == 8 && m.size > (256L << 20))
+                throw new Failed("deflated member of " + m.size + " bytes", false);
+            long have = part.isFile() ? part.length() : 0;
+            if (have > m.compressedSize) {
+                part.delete();
+                have = 0;
             }
-            if (crc != m.crc) throw new Failed(m.name + ": wrong checksum", false);
-            if (dest.exists()) dest.delete();
-            if (!tmp.renameTo(dest)) throw new IOException("cannot rename " + tmp);
+            if (have < m.compressedSize) {
+                HttpURLConnection c = open(m.data + have, m.data + m.compressedSize - 1);
+                try {
+                    if (stopped) throw new Stopped();
+                    checkDeadline();
+                    try (InputStream raw = c.getInputStream();
+                         FileOutputStream out = new FileOutputStream(part, have > 0)) {
+                        byte[] buf = new byte[65536];
+                        while (have < m.compressedSize) {
+                            if (stopped) throw new Stopped();
+                            checkDeadline();
+                            int want = (int) Math.min(buf.length, m.compressedSize - have);
+                            int n = raw.read(buf, 0, want);
+                            if (n < 0) break;
+                            if (stopped) throw new Stopped();
+                            if (n > 0) {
+                                out.write(buf, 0, n);
+                                have += n;
+                            }
+                            checkDeadline();
+                        }
+                    }
+                } finally {
+                    connections.remove(c);
+                    c.disconnect();
+                }
+                if (have != m.compressedSize)
+                    throw new IOException(m.name + ": connection ended early (" + have + "/" + m.compressedSize + ")");
+            }
+            if (m.method == 8) {
+                inflated.delete();
+                long crc;
+                try {
+                    crc = inflateToFile(part, inflated, m.size);
+                } catch (Failed e) {
+                    part.delete();
+                    throw e;
+                }
+                if (crc != m.crc) {
+                    part.delete();
+                    throw new Failed(m.name + ": wrong checksum", false);
+                }
+                if (dest.exists()) dest.delete();
+                if (!inflated.renameTo(dest)) throw new IOException("cannot rename " + inflated);
+                part.delete();
+            } else {
+                long crc = crc(part);
+                if (crc != m.crc) {
+                    part.delete();
+                    throw new Failed(m.name + ": wrong checksum", false);
+                }
+                if (dest.exists()) dest.delete();
+                if (!part.renameTo(dest)) throw new IOException("cannot rename " + part);
+            }
         } catch (IOException | RuntimeException e) {
-            tmp.delete();
+            inflated.delete();
+            if (timedOut) throw new IOException("firmware download timed out", e);
             throw e;
         } finally {
-            d.connections.remove(c);
-            c.disconnect();
+            synchronized (watchLock) {
+                watchDone[0] = true;
+                watchLock.notifyAll();
+            }
+            if (watchdog != null) {
+                try { watchdog.join(1000); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            }
         }
     }
 
@@ -665,6 +739,7 @@ final class FirmwareDownload {
         try (InputStream in = new FileInputStream(f)) {
             for (int n; (n = in.read(buf)) > 0; ) {
                 if (stopped) throw new Stopped();
+                checkDeadline();
                 crc.update(buf, 0, n);
             }
         }
@@ -677,17 +752,11 @@ final class FirmwareDownload {
     }
 
     private long inflateToFile(File src, File dst, long size) throws IOException {
-        try (InputStream in = new FileInputStream(src)) {
-            return inflateStreamToFile(in, dst, size);
-        }
-    }
-
-    private long inflateStreamToFile(InputStream src, File dst, long size) throws IOException {
         CRC32 crc = new CRC32();
         Inflater inf = new Inflater(true);
         long total = 0;
         byte[] buf = new byte[65536];
-        try (InputStream in = new InflaterInputStream(src, inf, 65536);
+        try (InputStream in = new InflaterInputStream(new FileInputStream(src), inf, 65536);
              OutputStream out = new FileOutputStream(dst)) {
             for (int n; (n = in.read(buf)) > 0; ) {
                 if (stopped) throw new Stopped();
@@ -727,7 +796,7 @@ final class FirmwareDownload {
             throw new Failed("bad archive range", false);
         HttpURLConnection c = open(from, from + count - 1);
         try (InputStream in = c.getInputStream()) {
-            return FirmwareRange.metadata(in, count);
+            return FirmwareRange.metadata(in, count, deadlineNanos);
         } finally {
             connections.remove(c);
             c.disconnect();
@@ -739,21 +808,15 @@ final class FirmwareDownload {
         if (stopped) throw new Stopped();
         if (from < 0 || to < from || to >= device.ipswSize)
             throw new Failed("bad archive range", false);
+        long now = System.nanoTime();
+        int connect = FirmwareRange.remainingTimeoutMs(connectTimeoutMs, deadlineNanos, now);
+        int read = FirmwareRange.remainingTimeoutMs(readTimeoutMs, deadlineNanos, now);
         String rangeHeader = FirmwareRange.requestHeader(from, to);
         HttpURLConnection c = (HttpURLConnection) new URL(device.ipswUrl).openConnection();
         connections.add(c);
         if (stopped) {  // stop() ran before the connection was in the set
             connections.remove(c);
             throw new Stopped();
-        }
-        checkDeadline();
-        int connect = connectTimeoutMs;
-        int read = readTimeoutMs;
-        if (deadlineNanos != 0) {
-            long remainingMs = (deadlineNanos - System.nanoTime()) / 1_000_000L;
-            if (remainingMs <= 0) throw new IOException("firmware download timed out");
-            connect = (int) Math.min(connect, Math.max(1L, remainingMs));
-            read = (int) Math.min(read, Math.max(1L, remainingMs));
         }
         c.setConnectTimeout(connect);
         c.setReadTimeout(read);
