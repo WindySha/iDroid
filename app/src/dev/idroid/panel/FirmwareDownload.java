@@ -71,6 +71,9 @@ final class FirmwareDownload {
     private final Context context;
     private final Device device;  // whose firmware this downloads
     private final int rangeConnections;
+    private final int connectTimeoutMs;
+    private final int readTimeoutMs;
+    private final long deadlineNanos;  // 0 when unbounded
     private volatile boolean stopped;
     private final Set<HttpURLConnection> connections = Collections.synchronizedSet(new HashSet<>());
     private String etag;
@@ -79,6 +82,18 @@ final class FirmwareDownload {
         context = c.getApplicationContext();
         device = Device.current(context);
         rangeConnections = FirmwareConnectionChooser.get(context);
+        connectTimeoutMs = 20000;
+        readTimeoutMs = 30000;
+        deadlineNanos = 0;
+    }
+
+    private FirmwareDownload(Device device, int connectTimeoutMs, int readTimeoutMs, long deadlineNanos) {
+        this.context = null;
+        this.device = device;
+        this.rangeConnections = 1;
+        this.connectTimeoutMs = connectTimeoutMs;
+        this.readTimeoutMs = readTimeoutMs;
+        this.deadlineNanos = deadlineNanos;
     }
 
     static File dir(Context c) {
@@ -299,6 +314,10 @@ final class FirmwareDownload {
 
     /** The members to fetch, where they are in the archive, from its end (the central directory). */
     private List<Member> plan() throws IOException {
+        return plan(null);
+    }
+
+    private List<Member> plan(String onlyMember) throws IOException {
         etag = null;
         long tailFrom = FirmwareRange.tailStart(device.ipswSize, 65536);
         byte[] tail = get(tailFrom, (int) (device.ipswSize - tailFrom));  // also takes the archive's strong ETag, if any
@@ -347,14 +366,15 @@ final class FirmwareDownload {
                 e += 4 + len;
             }
             for (int i = 0; i < device.members.length; i++)
-                if (device.members[i].equals(m.name)) {
+                if (device.members[i].equals(m.name) && (onlyMember == null || onlyMember.equals(m.name))) {
                     if (m.compressedSize != device.sizes[i] || (m.method != 0 && m.method != 8))
                         throw new Failed(m.name + " is not as expected", false);
                     plan.add(m);
                 }
             p += 46 + nameLen + extraLen + commentLen;
         }
-        if (plan.size() != device.members.length) throw new Failed("the archive lacks members iDroid needs", false);
+        int expected = onlyMember == null ? device.members.length : 1;
+        if (plan.size() != expected) throw new Failed("the archive lacks members iDroid needs", false);
         // The smallest first: what goes wrong with the archive shows in seconds, not after gigabytes.
         java.util.Collections.sort(plan, (x, y) -> Long.compare(x.compressedSize, y.compressedSize));
         for (Member m : plan) {
@@ -363,6 +383,66 @@ final class FirmwareDownload {
             m.data = m.header + 30 + (h.getShort(26) & 0xffff) + (h.getShort(28) & 0xffff);
         }
         return plan;
+    }
+
+    /**
+     * Fetches and CRC-verifies one IPSW member directly into {@code dest} without touching
+     * {@link #status} or {@code files/firmware/}. Used at boot to backfill small missing
+     * members such as the App cryptex on pre-existing roots.
+     */
+    static void fetchMember(Device device, String memberName, File dest,
+                            int connectTimeoutMs, int readTimeoutMs, long deadlineNanos) throws IOException {
+        FirmwareDownload d = new FirmwareDownload(device, connectTimeoutMs, readTimeoutMs, deadlineNanos);
+        Member m = d.plan(memberName).get(0);
+        if (m.method == 8 && m.size > (256L << 20))
+            throw new Failed("deflated member of " + m.size + " bytes", false);
+        File tmp = new File(dest.getPath() + ".part");
+        tmp.delete();
+        HttpURLConnection c = d.open(m.data, m.data + m.compressedSize - 1);
+        try (InputStream raw = c.getInputStream()) {
+            long crc;
+            if (m.method == 8) {
+                InputStream bounded = new InputStream() {
+                    long left = m.compressedSize;
+                    @Override public int read() throws IOException {
+                        byte[] b = new byte[1];
+                        int n = read(b, 0, 1);
+                        return n < 0 ? -1 : (b[0] & 0xff);
+                    }
+                    @Override public int read(byte[] b, int off, int len) throws IOException {
+                        d.checkDeadline();
+                        if (left <= 0) return -1;
+                        int n = raw.read(b, off, (int) Math.min(len, left));
+                        if (n > 0) left -= n;
+                        return n;
+                    }
+                };
+                crc = d.inflateStreamToFile(bounded, tmp, m.size);
+            } else {
+                CRC32 sum = new CRC32();
+                byte[] buf = new byte[65536];
+                long total = 0;
+                try (OutputStream out = new FileOutputStream(tmp)) {
+                    for (int n; total < m.size && (n = raw.read(buf, 0, (int) Math.min(buf.length, m.size - total))) > 0; ) {
+                        d.checkDeadline();
+                        sum.update(buf, 0, n);
+                        out.write(buf, 0, n);
+                        total += n;
+                    }
+                }
+                if (total != m.size) throw new IOException(m.name + ": connection ended early");
+                crc = sum.getValue();
+            }
+            if (crc != m.crc) throw new Failed(m.name + ": wrong checksum", false);
+            if (dest.exists()) dest.delete();
+            if (!tmp.renameTo(dest)) throw new IOException("cannot rename " + tmp);
+        } catch (IOException | RuntimeException e) {
+            tmp.delete();
+            throw e;
+        } finally {
+            d.connections.remove(c);
+            c.disconnect();
+        }
     }
 
     // ---- the members ----
@@ -591,15 +671,27 @@ final class FirmwareDownload {
         return crc.getValue();
     }
 
+    private void checkDeadline() throws IOException {
+        if (deadlineNanos != 0 && deadlineNanos - System.nanoTime() <= 0)
+            throw new IOException("firmware download timed out");
+    }
+
     private long inflateToFile(File src, File dst, long size) throws IOException {
+        try (InputStream in = new FileInputStream(src)) {
+            return inflateStreamToFile(in, dst, size);
+        }
+    }
+
+    private long inflateStreamToFile(InputStream src, File dst, long size) throws IOException {
         CRC32 crc = new CRC32();
         Inflater inf = new Inflater(true);
         long total = 0;
         byte[] buf = new byte[65536];
-        try (InputStream in = new InflaterInputStream(new FileInputStream(src), inf, 65536);
+        try (InputStream in = new InflaterInputStream(src, inf, 65536);
              OutputStream out = new FileOutputStream(dst)) {
             for (int n; (n = in.read(buf)) > 0; ) {
                 if (stopped) throw new Stopped();
+                checkDeadline();
                 total += n;
                 if (total > size) throw new Failed("deflated member larger than expected", false);
                 crc.update(buf, 0, n);
@@ -654,8 +746,17 @@ final class FirmwareDownload {
             connections.remove(c);
             throw new Stopped();
         }
-        c.setConnectTimeout(20000);
-        c.setReadTimeout(30000);
+        checkDeadline();
+        int connect = connectTimeoutMs;
+        int read = readTimeoutMs;
+        if (deadlineNanos != 0) {
+            long remainingMs = (deadlineNanos - System.nanoTime()) / 1_000_000L;
+            if (remainingMs <= 0) throw new IOException("firmware download timed out");
+            connect = (int) Math.min(connect, Math.max(1L, remainingMs));
+            read = (int) Math.min(read, Math.max(1L, remainingMs));
+        }
+        c.setConnectTimeout(connect);
+        c.setReadTimeout(read);
         c.setRequestProperty("Accept-Encoding", "identity");
         c.setRequestProperty("Range", rangeHeader);
         if (etag != null) c.setRequestProperty("If-Range", etag);

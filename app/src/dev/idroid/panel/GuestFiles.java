@@ -50,6 +50,7 @@ final class GuestFiles {
         copyCached(c, "assets/audio/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
         copyCached(c, "assets/daemons/", new File(root, "usr/libexec"));
         copyCached(c, "assets/gamepad/", new File(root, "System/Library/HIDPlugins/ServiceFilters"));
+        appCryptex(c, root, device);
         // With the launch daemons of the bootstrap's packages where that setting is on: a
         // boot without it (off, or a safe boot) runs none of them.
         daemonJobs(c, root, enableSileo && SileoBootstrap.isInstalled(root));
@@ -67,6 +68,97 @@ final class GuestFiles {
             Log.w(TAG, "cannot prepare rootless bootstrap", e);
             // Not to be tried again at every boot: Settings shows it off and downloads again.
             if (!SileoBootstrap.isInstalled(root)) SileoDownload.reject(downloads);
+        }
+    }
+
+    /**
+     * Roots installed before the App cryptex (141-08824-252.dmg) was unpacked lack
+     * private/preboot/Cryptexes/App, leaving System/Cryptexes/App dangling. Without it,
+     * launchd spawns xpcproxy for AuthenticationServicesAgent (which exits 78) and holds
+     * clients such as TikTok's ASAuthorizationController waiting forever, and Safari's
+     * Settings pane is empty. Fetch and unpack the small App cryptex once when missing;
+     * offline boots skip it cleanly and fwprep job prunes the dangling daemons until it is
+     * present.
+     */
+    private static void appCryptex(Context c, File root, Device device) {
+        String member = device.appCryptex();
+        if (member == null) return;
+        File appRoot = new File(root, "private/preboot/Cryptexes/App");
+        if (new File(appRoot, "usr/libexec/AuthenticationServicesAgent").isFile()) return;
+        File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
+        if (!fwprep.exists()) return;
+        File home = root.getParentFile();
+        File existing = FirmwareDownload.file(c, member);
+        File dmg = existing.isFile() ? existing : new File(home, "app-cryptex.dmg");
+        boolean downloaded = false;
+        if (!existing.isFile()) {
+            if (!hasInternet(c)) return;
+            if (!new File(home, "setup-ignore-space").exists() && Setup.freeStorage(c) < (64L << 20)) {
+                Log.w(TAG, "not enough free storage to install App cryptex");
+                return;
+            }
+            try {
+                long deadline = System.nanoTime() + 20_000_000_000L;
+                FirmwareDownload.fetchMember(device, member, dmg, 5000, 10000, deadline);
+                downloaded = true;
+            } catch (IOException e) {
+                Log.w(TAG, "cannot fetch App cryptex " + member, e);
+                dmg.delete();
+                return;
+            }
+        }
+        File staging = new File(appRoot.getParentFile(), "App.new");
+        File old = new File(appRoot.getParentFile(), "App.old");
+        try {
+            FirmwareInstall.deleteTree(staging);
+            FirmwareInstall.deleteTree(old);
+            appRoot.getParentFile().mkdirs();
+            Process p = new ProcessBuilder(fwprep.getPath(), "extract", dmg.getPath(), staging.getPath())
+                    .redirectErrorStream(true)
+                    .redirectOutput(new File(home, "fwprep-cryptex.log"))
+                    .start();
+            if (!BootWait.exited(p, 60)) {
+                p.destroyForcibly();
+                BootWait.exited(p, 5);
+                Log.w(TAG, "App cryptex extraction timed out");
+                return;
+            }
+            if (p.exitValue() != 0 || !new File(staging, "usr/libexec/AuthenticationServicesAgent").isFile()) {
+                Log.w(TAG, "App cryptex extraction failed (files/fwprep-cryptex.log)");
+                return;
+            }
+            if (appRoot.exists() && !appRoot.renameTo(old)) {
+                if (!FirmwareInstall.deleteTree(appRoot)) {
+                    Log.w(TAG, "cannot replace incomplete App cryptex at " + appRoot);
+                    return;
+                }
+            }
+            if (!staging.renameTo(appRoot)) {
+                Log.w(TAG, "cannot move App cryptex into " + appRoot);
+                if (old.exists()) old.renameTo(appRoot);
+                return;
+            }
+            Log.i(TAG, "installed App cryptex into " + appRoot);
+        } catch (IOException e) {
+            Log.w(TAG, "cannot unpack App cryptex", e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } finally {
+            FirmwareInstall.deleteTree(staging);
+            FirmwareInstall.deleteTree(old);
+            if (downloaded) dmg.delete();
+        }
+    }
+
+    private static boolean hasInternet(Context c) {
+        try {
+            android.net.ConnectivityManager cm = c.getSystemService(android.net.ConnectivityManager.class);
+            if (cm == null) return true;
+            android.net.Network network = cm.getActiveNetwork();
+            android.net.NetworkCapabilities caps = cm.getNetworkCapabilities(network);
+            return caps != null && caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET);
+        } catch (RuntimeException e) {
+            return true;
         }
     }
 
