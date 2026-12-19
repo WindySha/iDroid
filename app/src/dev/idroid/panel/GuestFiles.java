@@ -30,6 +30,7 @@ final class GuestFiles {
     private static final String TAG = "iDroid";
     private static final long APP_CRYPTEX_BOOT_WAIT_MS = 8_000L;
     private static final long APP_CRYPTEX_BG_DEADLINE_NS = 120_000_000_000L;
+    private static final long APP_CRYPTEX_MIN_FREE_BYTES = 64L << 20;
     private static final Object BACKFILL_LOCK = new Object();
     private static final Map<String, BackfillTask> activeBackfills = new HashMap<>();
 
@@ -164,10 +165,7 @@ final class GuestFiles {
         File dmg = existing.isFile() ? existing : (stagedDmg.isFile() ? stagedDmg : null);
         if (dmg == null) {
             if (!hasUnmeteredInternet(c)) return;
-            if (!new File(home, "setup-ignore-space").exists() && Setup.freeStorage(c) < (64L << 20)) {
-                Log.w(TAG, "not enough free storage to install App cryptex");
-                return;
-            }
+            if (!hasAppCryptexSpace(c, home)) return;
             BackfillTask task = startAppCryptexBackfill(key, root, cryptexesDir, backfillDir, device, member, stagedDmg);
             try {
                 task.thread.join(APP_CRYPTEX_BOOT_WAIT_MS);
@@ -182,12 +180,16 @@ final class GuestFiles {
             if (!stagedDmg.isFile()) return;
             dmg = stagedDmg;
         }
+        // Check extraction space for cached, deferred, and newly downloaded images alike;
+        // preserve stagedDmg when space is low so a later boot can unpack it without re-downloading.
+        if (!hasAppCryptexSpace(c, home)) return;
         boolean fromBackfill = dmg.equals(stagedDmg);
+        File extractLog = new File(home, "fwprep-cryptex.log");
         try {
             cryptexesDir.mkdirs();
             Process p = new ProcessBuilder(fwprep.getPath(), "extract", dmg.getPath(), staging.getPath())
                     .redirectErrorStream(true)
-                    .redirectOutput(new File(home, "fwprep-cryptex.log"))
+                    .redirectOutput(extractLog)
                     .start();
             if (!BootWait.exited(p, 60)) {
                 p.destroyForcibly();
@@ -197,7 +199,7 @@ final class GuestFiles {
             }
             if (p.exitValue() != 0 || !new File(staging, "usr/libexec/AuthenticationServicesAgent").isFile()) {
                 Log.w(TAG, "App cryptex extraction failed (files/fwprep-cryptex.log)");
-                if (fromBackfill) stagedDmg.delete();
+                if (fromBackfill && !isLowSpaceExtractionFailure(c, home, extractLog)) stagedDmg.delete();
                 return;
             }
             if (appRoot.exists() && !appRoot.renameTo(old)) {
@@ -254,6 +256,28 @@ final class GuestFiles {
             activeBackfills.put(key, task);
             worker.start();
             return task;
+        }
+    }
+
+    private static boolean hasAppCryptexSpace(Context c, File home) {
+        if (new File(home, "setup-ignore-space").exists()) return true;
+        if (Setup.freeStorage(c) >= APP_CRYPTEX_MIN_FREE_BYTES) return true;
+        Log.w(TAG, "not enough free storage to install App cryptex");
+        return false;
+    }
+
+    private static boolean isLowSpaceExtractionFailure(Context c, File home, File log) {
+        if (!new File(home, "setup-ignore-space").exists() && Setup.freeStorage(c) < APP_CRYPTEX_MIN_FREE_BYTES)
+            return true;
+        try (InputStream in = new FileInputStream(log)) {
+            byte[] buf = new byte[8192];
+            int total = 0;
+            for (int n; total < buf.length && (n = in.read(buf, total, buf.length - total)) > 0; ) total += n;
+            String text = new String(buf, 0, total, java.nio.charset.StandardCharsets.UTF_8)
+                    .toLowerCase(java.util.Locale.ROOT);
+            return text.contains("no space left on device") || text.contains("enospc");
+        } catch (IOException e) {
+            return false;
         }
     }
 
